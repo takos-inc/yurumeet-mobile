@@ -38,12 +38,21 @@ test("Yurumeet exposes manual, Cloudflare, and Takosumi setup paths", () => {
     createHostCenterHref({
       adapter: productAdapter,
       returnUri: "yurume://connect",
+      handoffNonce: "nonce_0123456789ABCDEF",
     }),
   );
   expect(hostCenter.origin + hostCenter.pathname).toBe(
-    "https://app.takosumi.com/new",
+    "https://app.takosumi.com/install",
   );
+  expect(hostCenter.searchParams.get("git")).toBe(
+    "https://github.com/takos-inc/yurumeet.git",
+  );
+  expect(hostCenter.searchParams.get("path")).toBe("deploy/takoform-edge-v1");
   expect(hostCenter.searchParams.get("product")).toBe("yurumeet");
+  expect(hostCenter.searchParams.get("return_uri")).toBe("yurume://connect");
+  expect(hostCenter.searchParams.get("handoff_nonce")).toBe(
+    "nonce_0123456789ABCDEF",
+  );
 });
 
 // Takosumi echoes back the catalog key it was handed, not the client key, so the
@@ -54,6 +63,7 @@ test("Yurumeet accepts the Host Center return deep link it asked for", () => {
       createHostCenterHref({
         adapter: productAdapter,
         returnUri: "yurume://connect",
+        handoffNonce: "nonce_0123456789ABCDEF",
       }),
     ).search,
   );
@@ -68,6 +78,7 @@ test("Yurumeet accepts the Host Center return deep link it asked for", () => {
   const payload = parseMobileConnectInput(returnHref!);
   expect(payload.hostUrl).toBe("https://meet.example");
   expect(payload.setupTicket).toBe("ticket-1");
+  expect(payload.handoffNonce).toBe("nonce_0123456789ABCDEF");
   expect(productAdapter.acceptedConnectProducts).toContain(payload.product!);
 });
 
