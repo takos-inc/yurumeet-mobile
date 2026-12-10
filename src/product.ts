@@ -9,10 +9,10 @@ export const productAdapter: MobileProductAdapter = {
   hostCenterLabel: "Takosumi",
   hostCenterUrl: "https://app.takosumi.com/new",
   hostCenterProduct: "yurumeet",
-  hostCenterSource: { git: "https://github.com/tako0614/yurumeet.git" },
+  hostCenterSource: { git: "https://github.com/takos-inc/yurumeet.git" },
   directDeployLabel: "Cloudflare",
   directDeployUrl:
-    "https://deploy.workers.cloudflare.com/?url=https://github.com/tako0614/yurumeet",
+    "https://deploy.workers.cloudflare.com/?url=https://github.com/takos-inc/yurumeet",
   directDeployDescription: "Cloudflareへ直接デプロイして接続する",
   // `yurumeet` is here because the Host Center return deep link echoes back the
   // catalog key we hand it in `hostCenterProduct`, not this app's client key.

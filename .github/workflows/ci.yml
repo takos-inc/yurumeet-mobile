@@ -15,7 +15,7 @@ concurrency:
 env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
   MOBILE_KIT_SOURCE_REF: 65820519d2e73befa550b96cd974c49b232cc41b
-  # Must exist on tako0614/takosumi. A workstation-local commit here fails every
+  # Must exist on takos-inc/takosumi. A workstation-local commit here fails every
   # PR at checkout with "upload-pack: not our ref".
   TAKOSUMI_SOURCE_REF: 2045296016a91b6ba2ca5066fdfb622c8d8fd1e3
 
@@ -36,7 +36,7 @@ jobs:
           persist-credentials: false
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
-          repository: tako0614/takosumi
+          repository: takos-inc/takosumi
           ref: ${{ env.TAKOSUMI_SOURCE_REF }}
           path: takosumi
           persist-credentials: false

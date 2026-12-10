@@ -1,7 +1,7 @@
 Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
 Upstream-Name: yurumeet-mobile
 Upstream-Contact: Takos Project
-Source: https://github.com/tako0614/yurumeet-mobile
+Source: https://github.com/takos-inc/yurumeet-mobile
 
 Files: *
 Copyright: 2026 Takos Project
