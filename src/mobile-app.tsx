@@ -281,6 +281,8 @@ export function createYurumeetMobileApp(
       manualActionLabel: "サーバーを自分で入力",
       manualActionDescription: "CloudflareやセルフホストのURLを使用",
       connectLabel: "サーバーURL",
+      connectRetryLabel: "再試行",
+      connectRetryStatus: "サーバーに接続できませんでした。",
       qrActionLabel: "接続QRを読み取る",
       discoveredHeading: "サーバーが見つかりました",
       homeFallbackTitle: "トーク",
