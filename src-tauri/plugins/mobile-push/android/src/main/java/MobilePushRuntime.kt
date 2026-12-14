@@ -11,6 +11,7 @@ private const val MAX_PENDING_EVENTS = 32
 
 internal object MobilePushRuntime {
     private val activatedEventsByPlugin = WeakHashMap<MobilePushPlugin, MutableSet<String>>()
+    private val suppressedEvents = mutableSetOf<String>()
     private val pendingEvents = mutableMapOf<String, ArrayDeque<JSObject>>()
     private var plugin: MobilePushPlugin? = null
     private var registrationEnabled = false
@@ -20,6 +21,7 @@ internal object MobilePushRuntime {
     fun beginRegistration(): Long {
         if (!registrationEnabled) registrationGeneration += 1
         registrationEnabled = true
+        suppressedEvents.remove(EVENT_TOKEN_REFRESH)
         return registrationGeneration
     }
 
@@ -27,6 +29,7 @@ internal object MobilePushRuntime {
     fun disableRegistration(): Long {
         registrationEnabled = false
         registrationGeneration += 1
+        suppressedEvents.add(EVENT_TOKEN_REFRESH)
         pendingEvents.remove(EVENT_TOKEN_REFRESH)
         return registrationGeneration
     }
@@ -50,46 +53,64 @@ internal object MobilePushRuntime {
 
     @Synchronized
     fun detach(current: MobilePushPlugin) {
-        if (plugin === current) plugin = null
         activatedEventsByPlugin.remove(current)
+        if (plugin === current) {
+            plugin = null
+            pendingEvents.clear()
+        }
     }
 
     fun publish(event: String, payload: JSObject) {
         val target = synchronized(this) {
             val current = plugin
             val activatedEvents = current?.let { activatedEventsByPlugin[it] }
-            if (current != null && activatedEvents != null && event in activatedEvents) {
+            if (event in suppressedEvents) {
+                null
+            } else if (current != null && activatedEvents != null && event in activatedEvents) {
                 current
             } else {
                 enqueue(event, payload)
                 null
             }
         }
-        target?.emit(event, payload)
+        if (target != null && isEventActiveFor(target, event)) {
+            target.emit(event, payload)
+        }
     }
 
     fun activate(event: String, current: MobilePushPlugin) {
         val pending = synchronized(this) {
-            if (plugin == null) plugin = current
+            // attach() is the exclusive owner of plugin installation; never
+            // resurrect a detached Activity's plugin instance.
             if (plugin !== current) return
+            suppressedEvents.remove(event)
             val activatedEvents = activatedEventsByPlugin.getOrPut(current) { mutableSetOf() }
             activatedEvents.add(event)
             pendingEvents.remove(event)?.toList().orEmpty()
         }
-        for (payload in pending) current.emit(event, payload)
+        for (payload in pending) {
+            if (!isEventActiveFor(current, event)) break
+            current.emit(event, payload)
+        }
     }
 
     @Synchronized
     fun deactivate(event: String, current: MobilePushPlugin) {
-        // Tauri's listener registry is authoritative. Keep this event behind
-        // this plugin instance's activation barrier so events from a
-        // signed-out session are dropped instead of being flushed into the
-        // next session, while Activity recreation creates a fresh barrier.
-        val activatedEvents = activatedEventsByPlugin[current] ?: return
-        activatedEvents.add(event)
+        // Keep process-level sign-out suppression separate from per-instance
+        // listener readiness so signed-out events are dropped even across
+        // Activity recreation, while signed-in recreation buffers until
+        // the replacement WebView activates its listeners.
+        activatedEventsByPlugin[current]?.remove(event)
         if (plugin === current) {
+            suppressedEvents.add(event)
             pendingEvents.remove(event)
         }
+    }
+
+    @Synchronized
+    private fun isEventActiveFor(current: MobilePushPlugin, event: String): Boolean {
+        val activatedEvents = activatedEventsByPlugin[current] ?: return false
+        return plugin === current && event !in suppressedEvents && event in activatedEvents
     }
 
     @Synchronized

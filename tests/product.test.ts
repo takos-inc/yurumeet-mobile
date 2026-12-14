@@ -292,11 +292,51 @@ test("Android MobilePushPlugin guards Firebase absence and tracks activation per
     ),
   ).text();
   expect(runtime).toContain("activatedEventsByPlugin");
+  expect(runtime).toContain("suppressedEvents");
   expect(runtime).toContain("event in activatedEvents");
   expect(runtime).not.toContain("activeListeners");
+  expect(runtime).not.toContain("if (plugin == null) plugin = current");
   expect(plugin).toContain("FirebaseApp.getApps(activity).isEmpty()");
   expect(plugin).toContain("catch (_: IllegalStateException)");
   expect(plugin).toContain("MobilePushRuntime.deactivate(event, this)");
+});
+
+test("Tauri Rust crates and JavaScript @tauri-apps packages stay on matching major.minor versions", async () => {
+  const cargoLock = Bun.TOML.parse(
+    await Bun.file(new URL("../src-tauri/Cargo.lock", import.meta.url)).text(),
+  ) as { package?: Array<{ name: string; version: string }> };
+  const rustVersions = new Map<string, string>();
+  for (const pkg of cargoLock.package ?? []) {
+    if (pkg.name === "tauri" || pkg.name.startsWith("tauri-plugin-")) {
+      rustVersions.set(pkg.name, pkg.version);
+    }
+  }
+  const pairs: Array<[string, string]> = [
+    ["tauri", "@tauri-apps/api"],
+    ["tauri", "@tauri-apps/cli"],
+    ["tauri-plugin-barcode-scanner", "@tauri-apps/plugin-barcode-scanner"],
+    ["tauri-plugin-biometric", "@tauri-apps/plugin-biometric"],
+    ["tauri-plugin-clipboard-manager", "@tauri-apps/plugin-clipboard-manager"],
+    ["tauri-plugin-deep-link", "@tauri-apps/plugin-deep-link"],
+    ["tauri-plugin-http", "@tauri-apps/plugin-http"],
+    ["tauri-plugin-notification", "@tauri-apps/plugin-notification"],
+    ["tauri-plugin-opener", "@tauri-apps/plugin-opener"],
+    ["tauri-plugin-os", "@tauri-apps/plugin-os"],
+    ["tauri-plugin-store", "@tauri-apps/plugin-store"],
+    ["tauri-plugin-stronghold", "@tauri-apps/plugin-stronghold"],
+  ];
+  const majorMinor = (version: string) => version.split(".").slice(0, 2).join(".");
+  for (const [crateName, jsName] of pairs) {
+    const rustVersion = rustVersions.get(crateName);
+    expect(rustVersion, `Cargo.lock must contain ${crateName}`).toBeDefined();
+    const pkgJson = (await Bun.file(
+      new URL(`../node_modules/${jsName}/package.json`, import.meta.url),
+    ).json()) as { version: string };
+    expect(
+      majorMinor(pkgJson.version),
+      `${crateName} (${rustVersion}) must match major.minor of ${jsName} (${pkgJson.version})`,
+    ).toBe(majorMinor(rustVersion!));
+  }
 });
 
 test("all checked-in iOS icons are opaque RGB PNGs and Android icon values do not clobber generated resources", () => {

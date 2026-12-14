@@ -61,31 +61,43 @@ test("product native bridge installs createTauriSafeFetch and wires biometric ch
   let capturedMaxRedirections: number | undefined;
   try {
     Object.defineProperty(globalThis, "window", { configurable: true, value: globalThis });
-    Object.defineProperty(globalThis, "__TAURI_OS_PLUGIN_INTERNALS__", { configurable: true, value: { platform: "android" } });
-    mockIPC((command, payload) => {
-      commands.push(command);
-      if (command === "plugin:biometric|status") {
-        return { isAvailable: true, biometryType: 1 };
-      }
-      if (command === "plugin:http|fetch") {
-        const config = (payload as { clientConfig?: { maxRedirections?: number } }).clientConfig;
-        capturedMaxRedirections = config?.maxRedirections;
-        return 1;
-      }
-      if (command === "plugin:http|fetch_send") {
-        return {
-          status: 302,
-          statusText: "Found",
-          url: "https://talk.example/api/dm/contacts",
-          headers: [["location", "https://evil.example/steal"]],
-          rid: 2,
-        };
-      }
-      if (command === "plugin:http|fetch_cancel_body" || command === "plugin:http|fetch_cancel") {
-        return;
-      }
-      throw new Error(`Unexpected IPC command: ${command}`);
+    Object.defineProperty(globalThis, "__TAURI_INTERNALS__", {
+      configurable: true,
+      value: {
+        invoke: async (
+          command: string,
+          _payload: unknown,
+          options?: { headers?: Record<string, string> },
+        ) => {
+          commands.push(command);
+          if (command === "plugin:biometric|status") {
+            return { isAvailable: true, biometryType: 1 };
+          }
+          if (command === "plugin:http|fetch") {
+            const rawConfig = options?.headers?.["client-config"];
+            const config = rawConfig
+              ? (JSON.parse(decodeURIComponent(rawConfig)) as { maxRedirections?: number })
+              : undefined;
+            capturedMaxRedirections = config?.maxRedirections;
+            return 1;
+          }
+          if (command === "plugin:http|fetch_send") {
+            return {
+              status: 302,
+              statusText: "Found",
+              url: "https://talk.example/api/dm/contacts",
+              headers: [["location", "https://evil.example/steal"]],
+              rid: 2,
+            };
+          }
+          if (command === "plugin:http|fetch_cancel_body" || command === "plugin:http|fetch_cancel") {
+            return;
+          }
+          throw new Error(`Unexpected IPC command: ${command}`);
+        },
+      },
     });
+    Object.defineProperty(globalThis, "__TAURI_OS_PLUGIN_INTERNALS__", { configurable: true, value: { platform: "android" } });
     const bridge = createProductNativeBridge();
     expect(bridge.checkBiometricAvailable).toBeDefined();
     expect(await bridge.checkBiometricAvailable!()).toBe(true);

@@ -102,6 +102,7 @@ interface Conversation {
   pendingRead: boolean;
   readObservedInitialized: boolean;
   acknowledged: Set<string>;
+  acknowledging: Set<string>;
   homePending: boolean;
 }
 
@@ -424,7 +425,7 @@ export function createTalkController(options: {
     if (!active(authority) || !recoveryLoaded) return;
     const key = JSON.stringify([item.contact.type, item.contact.apId]);
     if (recovered.get(key) !== item) return;
-    openGeneration += 1;
+    const nav = ++openGeneration;
     dismissNotification();
     stopRequests();
     stopReceive();
@@ -433,8 +434,8 @@ export function createTalkController(options: {
     const read = new AbortController(); readAbort = read;
     try {
       const contact = await loadTalkRecoveryContact(session, { type: item.contact.type, ap_id: item.contact.apId }, read.signal);
-      if (active(expected) && view === incarnation && !read.signal.aborted) { recoveryContactError = ""; await open(contact); }
-    } catch { if (active(expected) && view === incarnation) { recoveryContactError = "保存した相手を確認できませんでした。下書きは保持しています。もう一度開いてください。"; publish(); } }
+      if (active(expected) && view === incarnation && openGeneration === nav && !read.signal.aborted) { recoveryContactError = ""; await open(contact); }
+    } catch { if (active(expected) && view === incarnation && openGeneration === nav) { recoveryContactError = "保存した相手を確認できませんでした。下書きは保持しています。もう一度開いてください。"; publish(); } }
     finally { if (readAbort === read) readAbort = undefined; }
   }
 
@@ -476,14 +477,14 @@ export function createTalkController(options: {
 
   async function openNotification(request: TalkNotificationRequest, recipient: string) {
     if (!active(authority) || !notificationForeground() || request.sessionKey !== sessionKey) return;
-    openGeneration += 1;
+    const nav = ++openGeneration;
     stopRequests();
     notificationAbort?.abort();
     const read = new AbortController();
     notificationAbort = read;
     notification = { request, recipient, loading: true, error: "" };
     const expected = authority, incarnation = view;
-    const owns = () => active(expected) && notificationForeground() && view === incarnation && notificationAbort === read && !read.signal.aborted;
+    const owns = () => active(expected) && notificationForeground() && view === incarnation && openGeneration === nav && notificationAbort === read && !read.signal.aborted;
     publish();
     try {
       const contact = await loadTalkNotificationContact(session, request, recipient, read.signal, owns);
@@ -561,12 +562,10 @@ export function createTalkController(options: {
     const read = new AbortController(), expected = authority, incarnation = view;
     requestAbort = read;
     const owns = () => active(expected) && requestsVisible && view === incarnation && requestAbort === read && !read.signal.aborted;
+    if (options.recovery && !recoveryLoaded) void restoreRecovery();
     publish();
     try {
-      const [items] = await Promise.all([
-        loadTalkRequests(session, read.signal),
-        recoveryLoaded ? Promise.resolve() : awaitWithAbort(restoreRecovery(), read.signal),
-      ]);
+      const items = await loadTalkRequests(session, read.signal);
       if (!owns()) return;
       requestItems = items;
       requestNeedsRefresh = false;
@@ -584,13 +583,14 @@ export function createTalkController(options: {
 
   async function openRequest(item: TalkRequest) {
     if (!currentRequest(item)) return;
+    const nav = ++openGeneration;
     requestConfirmation = undefined;
     requestError = "";
     requestWork = "open";
     requestOpening = item.id;
     const read = new AbortController(), expected = authority, incarnation = view;
     requestAbort = read;
-    const owns = () => active(expected) && requestsVisible && view === incarnation && requestAbort === read && !read.signal.aborted;
+    const owns = () => active(expected) && requestsVisible && view === incarnation && openGeneration === nav && requestAbort === read && !read.signal.aborted;
     publish();
     try {
       const contact = await loadTalkRequestContact(session, item.sender.ap_id, read.signal);
@@ -679,7 +679,7 @@ export function createTalkController(options: {
   function scheduleReceive() {
     cancelReceive?.();
     cancelReceive = undefined;
-    if (!canReceive() || receiveFailed || receiveAbort) return;
+    if (!canReceive() || receiveFailed || receiveAbort || readAbort) return;
     const schedule = options.receive!.schedule ?? ((work: () => void, delayMs: number) => {
       const id = setTimeout(work, delayMs);
       return () => clearTimeout(id);
@@ -692,7 +692,7 @@ export function createTalkController(options: {
 
   async function refreshLatest(readPage = true) {
     const entry = selected;
-    if (!canReceive() || !entry || receiveAbort) return;
+    if (!canReceive() || !entry || receiveAbort || readAbort) return;
     if (!readPage && (receiveFailed || !entry.readObservedInitialized || (!entry.homePending && (!entry.pendingRead || entry.gaps.size > 0)) ||
       options.receive?.canMarkRead?.() === false)) return;
     if (loading || loadingOlder || entry.sending) { scheduleReceive(); return; }
@@ -702,9 +702,10 @@ export function createTalkController(options: {
     cancelReceive = undefined;
     receiveAbort = read;
     const owns = () => receiveAbort === read && !read.signal.aborted && canReceive() && current(expected, incarnation, entry);
+    const needsInitialRead = !entry.readObservedInitialized;
     publish();
     try {
-      if (!entry.readObservedInitialized) {
+      if (needsInitialRead) {
         await initializeObservedTalkRead(requestSession, entry.contact, read.signal);
         if (!owns()) return;
         entry.readObservedInitialized = true;
@@ -715,6 +716,13 @@ export function createTalkController(options: {
         const shown = new Set(entry.messages.map(message => message.id));
         const arrived = page.messages.some(message => !shown.has(message.id));
         mergeLatest(entry, page);
+        if (needsInitialRead) {
+          // Record authoritative initial history read so restored uncertain sends
+          // can be explicitly confirmed after foreground/manual recovery, and
+          // recompute pendingRead for previously loaded rows too.
+          entry.recoveryRead = true;
+          entry.pendingRead ||= entry.messages.some(message => !entry.acknowledged.has(message.id));
+        }
         entry.pendingRead ||= arrived;
         entry.readError = "";
         publish();
@@ -749,9 +757,14 @@ export function createTalkController(options: {
     const available = new Set(entry.messages.map(message => message.id));
     if (typeof options.observedMessageIds !== "function") throw new Error("表示済みメッセージを確認できませんでした。");
     const visible = options.observedMessageIds();
-    const ids = [...new Set(visible)].filter(id => available.has(id) && !entry.acknowledged.has(id));
+    const ids = [...new Set(visible)].filter(id => available.has(id) && !entry.acknowledged.has(id) && !entry.acknowledging.has(id));
     if (!ids.length) return;
-    await acknowledgeObservedTalkMessages(requestSession, entry.contact, ids, signal);
+    for (const id of ids) entry.acknowledging.add(id);
+    try {
+      await acknowledgeObservedTalkMessages(requestSession, entry.contact, ids, signal);
+    } finally {
+      for (const id of ids) entry.acknowledging.delete(id);
+    }
     if (!owns()) return;
     for (const id of ids) entry.acknowledged.add(id);
     entry.pendingRead = entry.messages.some(message => !entry.acknowledged.has(message.id));
@@ -762,7 +775,7 @@ export function createTalkController(options: {
     if (!notificationForeground()) suspendNotification();
     stopReceive();
     receiveFailed = false;
-    if (canReceive()) void refreshLatest();
+    if (!readAbort && canReceive()) void refreshLatest();
     else publish();
   }
 
@@ -810,7 +823,7 @@ export function createTalkController(options: {
         readError: "", sendError: "", sendOutcome: 0, confirmed: new Map(),
         hasMore: undefined, nextCursor: null, cursors: new Set(), historyError: "",
         gaps: new Map(),
-        pendingRead: false, readObservedInitialized: false, homePending: false, acknowledged: new Set(),
+        pendingRead: false, readObservedInitialized: false, homePending: false, acknowledged: new Set(), acknowledging: new Set(),
       };
       conversations.set(key, entry);
       const owned = entry, expected = authority;
@@ -886,13 +899,14 @@ export function createTalkController(options: {
     const sendOutcome = entry.sendOutcome;
     selected = entry;
     if (entry.messageActions?.state()?.pending) {
-      loading = false; loadingOlder = false; publish(); return;
+      readAbort = undefined; loading = false; loadingOlder = false; publish(); return;
     }
     entry.confirmed.clear();
     entry.gaps.clear();
     entry.pendingRead = false;
     entry.readObservedInitialized = false;
     entry.acknowledged.clear();
+    entry.acknowledging.clear();
     entry.homePending = false;
     loading = true;
     loadingOlder = false;
@@ -961,11 +975,22 @@ export function createTalkController(options: {
     try {
       const page = await loadTalkMessagePage(requestSession, entry.contact, read.signal, cursor);
       if (!current(expected, incarnation, entry)) return;
+      const serverMessages = entry.messages.filter((shown) => !entry.confirmed.has(shown.id));
       if (page.hasMore === undefined || (page.hasMore && (
         !page.nextCursor || entry.cursors.has(page.nextCursor) ||
-        page.messages.every((message) => entry.messages.some((shown) => shown.id === message.id))
+        page.messages.every((message) => serverMessages.some((shown) => shown.id === message.id))
       ))) throw new Error("以前のメッセージの続きを確認できませんでした。もう一度読み込んでください。");
-      entry.messages = prependUniqueMobileItemsByKey(page.messages, entry.messages, (message) => message.id);
+      // Reconcile locally appended send ACKs that now appear on an authoritative
+      // older server page so they move to their true chronological position and
+      // are no longer treated as unobserved overlays on subsequent polls.
+      const reconciled = new Set<string>();
+      for (const message of page.messages) {
+        if (entry.confirmed.delete(message.id)) reconciled.add(message.id);
+      }
+      const existing = reconciled.size
+        ? entry.messages.filter((shown) => !reconciled.has(shown.id))
+        : entry.messages;
+      entry.messages = prependUniqueMobileItemsByKey(page.messages, existing, (message) => message.id);
       entry.pendingRead ||= page.messages.some(message => !entry.acknowledged.has(message.id));
       entry.hasMore = page.hasMore;
       entry.nextCursor = page.nextCursor;

@@ -104,3 +104,56 @@ test("failed rollback unlisten on activate_event error is retained and retried o
   await plugin.unregister!();
   expect(unregisterCalls).toBe(3);
 });
+
+test("stalled retained listener cleanup never delays provider unregister behind a newer getToken", async () => {
+  const commands: string[] = [];
+  let releaseStalledUnlisten: (() => void) | undefined;
+  let unlistenAttempt = 0;
+
+  const plugin = createProductMobilePushPluginModule({
+    invoke: (async (command: string) => {
+      commands.push(command);
+      if (command === "plugin:mobile-push|activate_event") {
+        throw new Error("activate failed");
+      }
+      if (command === "plugin:mobile-push|get_token") {
+        return { token: "fresh-token", provider: "fcm", environment: "production" };
+      }
+      return undefined;
+    }) as never,
+    addPluginListener: (async () => ({
+      plugin: "mobile-push",
+      event: "notification-received",
+      channelId: 3,
+      async unregister() {
+        unlistenAttempt += 1;
+        if (unlistenAttempt <= 2) throw new Error("initial rollback failed");
+        await new Promise<void>((resolve) => {
+          releaseStalledUnlisten = resolve;
+        });
+      },
+    } as unknown as PluginListener)) as never,
+  });
+
+  await expect(plugin.onNotificationReceived!(() => {})).rejects.toThrow("activate failed");
+
+  // Unregister must dispatch provider unregister immediately without waiting
+  // for the stalled retained listener cleanup.
+  await plugin.unregister!();
+  const token = await plugin.getToken!();
+  expect(token).toEqual({
+    token: "fresh-token",
+    provider: "fcm",
+    environment: "production",
+  });
+
+  // Releasing the stalled listener cleanup later must NOT trigger another unregister.
+  releaseStalledUnlisten?.();
+  await Promise.resolve();
+  expect(commands).toEqual([
+    "plugin:mobile-push|activate_event",
+    "plugin:mobile-push|deactivate_event",
+    "plugin:mobile-push|unregister",
+    "plugin:mobile-push|get_token",
+  ]);
+});

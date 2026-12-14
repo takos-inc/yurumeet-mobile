@@ -206,14 +206,26 @@ test("P1-YM2: showRequests awaits slow recovery load and blocks rejecting a peer
 
   const showing = c.showRequests();
   await readStarted.promise;
-  // While recovery is still loading, requests are not yet ready for rejection.
-  expect(c.state().requests?.needsRefresh).toBe(true);
-  holdRead.resolve();
+  // Requests list publishes immediately without being blocked by slow storage recovery,
+  // while rejection stays fail-closed until recovery finishes.
   await showing;
-
   expect(c.state().requests?.needsRefresh).toBe(false);
+  expect(c.state().requests?.loading).toBe(false);
   expect(c.state().requests?.items).toHaveLength(1);
-  // Attempting to reject Alice MUST be blocked by the unopened recovered uncertain send.
+  expect(c.state().recovery?.ready).toBe(false);
+
+  c.confirmRejectRequest(c.state().requests!.items[0]!);
+  await c.rejectRequest();
+  expect(c.state().requests?.confirmation).toBeUndefined();
+  expect(c.state().requests?.error).toContain("拒否できません");
+  expect(rejectCalls).toBe(0);
+
+  // Once slow recovery settles, the unopened recovered uncertain send still blocks rejection.
+  holdRead.resolve();
+  for (let i = 0; i < 40 && !c.state().recovery?.ready; i += 1) {
+    await Promise.resolve();
+  }
+  expect(c.state().recovery?.ready).toBe(true);
   c.confirmRejectRequest(c.state().requests!.items[0]!);
   await c.rejectRequest();
   expect(c.state().requests?.confirmation).toBeUndefined();
@@ -326,7 +338,9 @@ test("P1-YM3: mergeLatest creates a gap instead of silently skipping messages wh
   const tick = scheduled;
   scheduled = undefined;
   tick?.();
-  await Bun.sleep(10);
+  for (let i = 0; i < 60 && c.state().gaps.length === 0; i += 1) {
+    await Promise.resolve();
+  }
 
   // A gap MUST be exposed before msg-015 because msg-015 was only locally appended,
   // not received from a contiguous server page.
@@ -338,10 +352,92 @@ test("P1-YM3: mergeLatest creates a gap instead of silently skipping messages wh
   );
 });
 
+test("P1-YM3: loadOlder reconciles a locally confirmed send into its true chronological position", async () => {
+  let scheduled: (() => void) | undefined;
+  let pollCount = 0;
+  const sentAck = makeMessage(15, {
+    content: "Sent in empty chat",
+    sender: { ap_id: me, preferred_username: "me", name: "Me" },
+  });
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = new URL(String(input));
+    if (url.pathname.endsWith("/read-observed/init")) return observedInitAck();
+    if (url.pathname.endsWith("/read-observed")) return observedMessageAck(init);
+    if (init?.method === "POST" && url.pathname.endsWith("/messages")) {
+      return Response.json({ message: sentAck });
+    }
+    if (url.searchParams.has("before")) {
+      return Response.json({
+        messages: [...Array.from({ length: 14 }, (_, i) => makeMessage(i + 1)), sentAck],
+        has_more: false,
+      });
+    }
+    pollCount += 1;
+    if (pollCount === 1) {
+      return Response.json({ messages: [], has_more: false });
+    }
+    return Response.json({
+      messages: Array.from({ length: 50 }, (_, i) => makeMessage(16 + i)),
+      has_more: true,
+    });
+  }) as typeof fetch;
+
+  const c = createTalkController({
+    session,
+    actorApId: me,
+    refreshHome: async () => {},
+    observedMessageIds: () => c.state().messages.map((m) => m.id),
+    receive: {
+      isForeground: () => true,
+      schedule: (work) => {
+        scheduled = work;
+        return () => { if (scheduled === work) scheduled = undefined; };
+      },
+    },
+  });
+  controllers.push(c);
+
+  await c.open(alice);
+  c.setDraft("Sent in empty chat");
+  await c.send();
+  expect(c.state().messages.map((m) => m.id)).toEqual(["msg-015"]);
+
+  // Next poll returns 16..65 (has_more: true) before msg-015 appears on an older page.
+  const firstPoll = scheduled;
+  scheduled = undefined;
+  firstPoll?.();
+  for (let i = 0; i < 60 && !c.state().hasMore; i += 1) {
+    await Promise.resolve();
+  }
+  expect(c.state().hasMore).toBe(true);
+
+  // Loading older history (1..15) must place msg-015 at index 14 (NOT stranded at tail).
+  await c.loadOlder();
+  expect(c.state().messages.map((m) => m.id)).toEqual(
+    Array.from({ length: 65 }, (_, i) => makeMessage(i + 1).id),
+  );
+  expect(c.state().hasMore).toBe(false);
+
+  // Subsequent poll must keep msg-015 at index 14 with zero errors or gaps.
+  const secondPoll = scheduled as (() => void) | undefined;
+  scheduled = undefined;
+  secondPoll?.();
+  for (let i = 0; i < 60 && pollCount < 3; i += 1) {
+    await Promise.resolve();
+  }
+  for (let i = 0; i < 20; i += 1) await Promise.resolve();
+  expect(c.state().error).toBe("");
+  expect(c.state().gaps).toEqual([]);
+  expect(c.state().messages.map((m) => m.id)).toEqual(
+    Array.from({ length: 65 }, (_, i) => makeMessage(i + 1).id),
+  );
+});
+
 // --- P1-YM4: readObservedInitialized re-runs read-observed/init on foreground recovery until it succeeds ---
 test("P1-YM4: foreground recovery and manual refresh re-run read-observed/init until it succeeds", async () => {
   let initStatus = 503;
   const calls: string[] = [];
+  let settleCount = 0;
   globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     const path = new URL(String(input)).pathname;
     calls.push(`${init?.method ?? "GET"} ${path}`);
@@ -357,7 +453,7 @@ test("P1-YM4: foreground recovery and manual refresh re-run read-observed/init u
   const c = createTalkController({
     session,
     actorApId: me,
-    refreshHome: async () => {},
+    refreshHome: async () => { settleCount += 1; },
     observedMessageIds: () => c.state().messages.map((m) => m.id),
     receive: { isForeground: () => true, schedule: () => () => {} },
   });
@@ -372,7 +468,10 @@ test("P1-YM4: foreground recovery and manual refresh re-run read-observed/init u
   // First foreground recovery still sees 404 -> must fail closed without GET /messages or POST /read-observed.
   initStatus = 404;
   c.foregroundChanged();
-  await Bun.sleep(10);
+  for (let i = 0; i < 60 && calls.filter((call) => call.endsWith("/read-observed/init")).length < 2; i += 1) {
+    await Promise.resolve();
+  }
+  for (let i = 0; i < 20; i += 1) await Promise.resolve();
   expect(calls.filter((call) => call.endsWith("/read-observed/init"))).toHaveLength(2);
   expect(calls.some((call) => call.includes("/messages"))).toBe(false);
   expect(calls.some((call) => call.endsWith("/read-observed"))).toBe(false);
@@ -380,16 +479,84 @@ test("P1-YM4: foreground recovery and manual refresh re-run read-observed/init u
   // Once init recovers, foreground recovery runs init -> GET /messages -> POST /read-observed.
   initStatus = 200;
   c.foregroundChanged();
-  await Bun.sleep(10);
+  for (let i = 0; i < 60 && settleCount < 1; i += 1) {
+    await Promise.resolve();
+  }
   expect(calls.filter((call) => call.endsWith("/read-observed/init"))).toHaveLength(3);
   expect(c.state().messages).toHaveLength(1);
   expect(c.state().error).toBe("");
   expect(calls.filter((call) => call.endsWith("/read-observed"))).toHaveLength(1);
 
   // Subsequent refresh does NOT redundantly re-run init for this conversation lifetime.
+  const prevCalls = calls.length;
   c.foregroundChanged();
-  await Bun.sleep(10);
+  for (let i = 0; i < 60 && calls.length === prevCalls; i += 1) {
+    await Promise.resolve();
+  }
+  for (let i = 0; i < 20; i += 1) await Promise.resolve();
   expect(calls.filter((call) => call.endsWith("/read-observed/init"))).toHaveLength(3);
+});
+
+test("P1-YM4: foreground recovery after failed init unlocks explicit review confirmation for a restored uncertain send", async () => {
+  const values = new Map<string, string>();
+  const store: MobileSecureStore = {
+    kind: "secure",
+    async get(key) { return values.get(key); },
+    async set(key, value) { values.set(key, value); },
+    async delete(key) { values.delete(key); },
+  };
+  const recovery = createTalkRecoveryStore({
+    store,
+    scope: { product: "yurume", hostUrl: session.hostUrl, actorApId: me },
+  });
+  await recovery.save([
+    {
+      contact: { type: "user", apId: alice.ap_id },
+      content: "uncertain restored",
+      attachments: [],
+      sendState: "uncertain",
+      intent: { attemptId: "attempt-ym4", content: "uncertain restored", attachments: [] },
+    },
+  ]);
+
+  let initStatus = 503;
+  let homeRefreshes = 0;
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const path = new URL(String(input)).pathname;
+    if (path.endsWith("/read-observed/init")) {
+      return initStatus === 200
+        ? observedInitAck()
+        : Response.json({ error: "unavailable" }, { status: initStatus });
+    }
+    if (path.endsWith("/read-observed")) return observedMessageAck(init);
+    return Response.json({ messages: [makeMessage(1)], has_more: false });
+  }) as typeof fetch;
+
+  const c = createTalkController({
+    session,
+    actorApId: me,
+    recovery,
+    refreshHome: async () => { homeRefreshes += 1; },
+    observedMessageIds: () => c.state().messages.map((m) => m.id),
+    receive: { isForeground: () => true, schedule: () => () => {} },
+  });
+  controllers.push(c);
+
+  await c.open(alice);
+  expect(c.state().uncertain).toBe(true);
+  expect(c.state().recovery?.canConfirmReview).toBe(false);
+
+  initStatus = 200;
+  c.foregroundChanged();
+  for (let i = 0; i < 60 && homeRefreshes < 1; i += 1) {
+    await Promise.resolve();
+  }
+
+  expect(c.state().error).toBe("");
+  expect(c.state().uncertain).toBe(true);
+  expect(c.state().recovery?.canConfirmReview).toBe(true);
+  await c.confirmRecoveryReview();
+  expect(c.state().uncertain).toBe(false);
 });
 
 // --- P2-1: Do NOT persist empty snapshots on backgrounding & never lock on expired empty snapshots ---
@@ -495,18 +662,22 @@ test("P2-2: loadOlder during in-flight initial read-ACK does not abort ACK or pe
   // User triggers loadOlder while initial read-ACK is still in flight.
   await c.loadOlder();
   expect(ackSignal?.aborted).toBe(false);
+  // Polling must NOT be scheduled while initial read-ACK is still in flight (prevents duplicate ACKs).
+  expect(scheduled).toBeUndefined();
 
   ackHeld.resolve(Response.json({ success: true, message_ids: ["msg-002"] }));
   await opening;
   expect(c.state().error).toBe("");
   expect(c.state().messages.map((m) => m.id)).toEqual(["msg-001", "msg-002"]);
 
-  // Live polling must still be active (not permanently suspended by receiveFailed).
+  // Live polling resumes cleanly once the initial read-ACK completes.
   expect(scheduled).toBeDefined();
   const tick = scheduled;
   scheduled = undefined;
   tick?.();
-  await Bun.sleep(10);
+  for (let i = 0; i < 60 && c.state().messages.length < 3; i += 1) {
+    await Promise.resolve();
+  }
   expect(latestReads).toBe(2);
   expect(c.state().messages.map((m) => m.id)).toEqual(["msg-001", "msg-002", "msg-003"]);
 });
@@ -691,6 +862,98 @@ test("P2-5: superseding notification lookup with a 404 recovered-contact open do
   expect(c.state().notification?.loading ?? false).toBe(false);
   expect(c.state().notification).toBeUndefined();
   expect(c.state().recovery?.error).toContain("保存した相手を確認できませんでした");
+});
+
+test("P2-3/P2-5: openRecovered finishing first after a newer openNotification cannot override or dismiss the notification", async () => {
+  const bob: TalkContact = {
+    type: "user",
+    ap_id: "https://peer.example/users/bob",
+    preferred_username: "bob",
+    name: "Bob",
+    icon_url: null,
+    last_message: null,
+    last_message_at: null,
+    unread_count: 0,
+  };
+  const values = new Map<string, string>();
+  const store: MobileSecureStore = {
+    kind: "secure",
+    async get(key) { return values.get(key); },
+    async set(key, value) { values.set(key, value); },
+    async delete(key) { values.delete(key); },
+  };
+  const recovery = createTalkRecoveryStore({
+    store,
+    scope: { product: "yurume", hostUrl: session.hostUrl, actorApId: me },
+  });
+  await recovery.save([
+    { contact: { type: "user", apId: alice.ap_id }, content: "saved for alice", attachments: [], sendState: "draft" },
+  ]);
+
+  const recoveredContactGate = deferred<Response>();
+  const recoveredContactEntered = deferred<void>();
+  const notifTargetGate = deferred<Response>();
+  const notifTargetEntered = deferred<void>();
+  const eventId = "https://remote.example/events/bob-wins";
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const path = new URL(String(input)).pathname;
+    if (path === `/api/dm/contact/${encodeURIComponent(alice.ap_id)}`) {
+      recoveredContactEntered.resolve();
+      return recoveredContactGate.promise;
+    }
+    if (path === "/api/dm/notification-target") {
+      notifTargetEntered.resolve();
+      return notifTargetGate.promise;
+    }
+    if (path === `/api/dm/contact/${encodeURIComponent(bob.ap_id)}`) {
+      return Response.json({ contact: bob });
+    }
+    if (path.endsWith("/read-observed/init")) return observedInitAck();
+    if (path.endsWith("/read-observed")) return observedMessageAck(init);
+    if (path.endsWith("/messages")) return Response.json({ messages: [], has_more: false });
+    throw new Error(`Unexpected ${path}`);
+  }) as typeof fetch;
+
+  const c = createTalkController({
+    session,
+    actorApId: me,
+    recovery,
+    refreshHome: async () => {},
+    observedMessageIds: () => [],
+  });
+  controllers.push(c);
+  await c.restoreRecovery();
+
+  // Start opening recovered contact Alice first.
+  const openingAlice = c.openRecovered(c.state().recovery!.drafts[0]!);
+  await recoveredContactEntered.promise;
+
+  // User then taps notification for Bob before Alice's contact lookup finishes.
+  const req = talkNotificationRequest({
+    session,
+    kind: "tapped",
+    notification: { data: { event_id: eventId } },
+  })!;
+  const openingBob = c.openNotification(req, me);
+  await notifTargetEntered.promise;
+
+  // Alice's stale contact lookup resolves FIRST -> MUST be ignored without dismissing Bob's notification!
+  recoveredContactGate.resolve(Response.json({ contact: alice }));
+  await openingAlice;
+  expect(c.state().selected).toBeUndefined();
+  expect(c.state().notification?.loading).toBe(true);
+
+  // Bob's notification completes and opens Bob.
+  notifTargetGate.resolve(
+    Response.json({
+      event_id: eventId,
+      recipient_ap_id: me,
+      target: { type: "user", ap_id: bob.ap_id },
+    }),
+  );
+  await openingBob;
+  expect(c.state().selected?.ap_id).toBe(bob.ap_id);
+  expect(c.state().notification).toBeUndefined();
 });
 
 // --- P2-7: Visible sender display name on incoming community messages ---

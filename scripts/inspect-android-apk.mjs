@@ -1,6 +1,7 @@
 #!/usr/bin/env bun
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
+import { closeSync, createReadStream, existsSync, openSync } from "node:fs";
 import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -13,12 +14,15 @@ const HELP = `Inspect a Yurumeet Android APK without signing, installing, or pub
 Usage: bun run inspect:android-apk -- <apk> --build-tools <Android build-tools directory>
        [--allow-debuggable] [--require-signed] [--readelf <executable>]
 
-Requires aapt, apksigner, zipalign, unzip, and readelf. Expected identity,
-deep-link schemes, backup/camera hardening, and launcher icons come from this
-product's source. --require-signed requires a valid APK signature; it does not
-establish the publisher's signing identity. This is a static inspection, not the
-native release or device gate.
+Requires aapt or aapt2, apksigner, zipalign, unzip, and readelf. Expected
+identity, deep-link schemes, backup/camera hardening, messaging service, and
+launcher icons come from this product's source. --require-signed requires a
+valid APK signature; it does not establish the publisher's signing identity.
+This is a static inspection, not the native release or device gate.
 `;
+
+const PRODUCT_MESSAGING_SERVICE =
+  "jp.takos.mobile.push.TakosFirebaseMessagingService";
 
 const OPTIONAL_CAMERA_FEATURES = [
   "android.hardware.camera.any",
@@ -44,15 +48,43 @@ const PRODUCT_LAUNCHER_ICONS = [
   },
 ];
 
+const SIXTY_FOUR_BIT_ABIS = new Set(["arm64-v8a", "x86_64"]);
+
 function processClient(file, args, binary = false) {
   const result = spawnSync(file, args, {
     encoding: binary ? null : "utf8",
     maxBuffer: 64 * 1024 * 1024,
-    timeout: 30_000,
+    timeout: 60_000,
     windowsHide: true,
   });
   if (result.error) throw new Error(`${path.basename(file)}: ${result.error.message}`);
   return { status: result.status, stdout: result.stdout, stderr: result.stderr };
+}
+
+async function sha256File(filePath) {
+  const hash = createHash("sha256");
+  for await (const chunk of createReadStream(filePath)) {
+    hash.update(chunk);
+  }
+  return hash.digest("hex");
+}
+
+function streamUnzipEntryToFile(apkFile, entry, destination) {
+  const fd = openSync(destination, "wx", 0o600);
+  try {
+    const result = spawnSync("unzip", ["-p", apkFile, entry], {
+      stdio: ["ignore", fd, "pipe"],
+      encoding: "utf8",
+      timeout: 60_000,
+      windowsHide: true,
+    });
+    if (result.error) throw new Error(`unzip: ${result.error.message}`);
+    if (result.status !== 0) {
+      throw new Error(`unzip exited ${result.status}: ${String(result.stderr ?? "").slice(0, 1000)}`);
+    }
+  } finally {
+    closeSync(fd);
+  }
 }
 
 function xmlTree(source) {
@@ -70,8 +102,12 @@ function xmlTree(source) {
     }
     const attribute = /^\s*A: ([^(\s=]+)(?:\([^)]*\))?=(.*)$/u.exec(line);
     if (!attribute) continue;
+    const attrName = attribute[1].replace(
+      /^http:\/\/schemas\.android\.com\/apk\/res\/android:/u,
+      "android:",
+    );
     const quoted = /^("(?:\\.|[^"\\])*")/u.exec(attribute[2]);
-    stack.at(-1).node.attrs[attribute[1]] = quoted
+    stack.at(-1).node.attrs[attrName] = quoted
       ? JSON.parse(quoted[1])
       : attribute[2].trim();
   }
@@ -121,6 +157,47 @@ function readPngDimensions(bytes) {
   return { width: bytes.readUInt32BE(16), height: bytes.readUInt32BE(20) };
 }
 
+function parseResourceMap(resourcesDump) {
+  const map = new Map();
+  for (const line of resourcesDump.split(/\r?\n/u)) {
+    const match = /\bresource\s+(0x[0-9a-f]+)\s+(?:[^\s:]+:)?([a-z0-9_]+\/[A-Za-z0-9_.-]+)/iu.exec(line);
+    if (match) {
+      map.set(match[1].toLowerCase(), match[2]);
+    }
+  }
+  return map;
+}
+
+function resolveDrawableRef(rawValue, resourceMap) {
+  if (typeof rawValue !== "string") return undefined;
+  const trimmed = rawValue.trim();
+  const idMatch = /^@(0x[0-9a-f]+)/iu.exec(trimmed);
+  if (idMatch) {
+    return resourceMap.get(idMatch[1].toLowerCase());
+  }
+  const namedMatch = /^@(?:[^\s:\/]+:)?([a-z0-9_]+\/[A-Za-z0-9_.-]+)/iu.exec(trimmed);
+  if (namedMatch) {
+    return namedMatch[1];
+  }
+  return undefined;
+}
+
+function adaptiveIconIssues(xmlSource, entryPath, resourceMap) {
+  const tree = xmlTree(xmlSource);
+  const foregrounds = descendants(tree, "foreground");
+  if (foregrounds.length !== 1) {
+    return [`Adaptive icon ${entryPath} must declare exactly one <foreground> element`];
+  }
+  const drawableRef = foregrounds[0].attrs["android:drawable"];
+  const resolved = resolveDrawableRef(drawableRef, resourceMap);
+  if (resolved !== "mipmap/ic_launcher_foreground") {
+    return [
+      `Adaptive icon ${entryPath} foreground must reference mipmap/ic_launcher_foreground (resolved: ${resolved ?? String(drawableRef)})`,
+    ];
+  }
+  return [];
+}
+
 function manifestIssues(source, schemes, { allowDebuggable }) {
   const tree = xmlTree(source);
   const applications = descendants(tree, "application");
@@ -150,6 +227,9 @@ function manifestIssues(source, schemes, { allowDebuggable }) {
   const messaging = application.children.filter((node) => node.tag === "service" &&
     node.children.some((filter) => filter.tag === "intent-filter" && named(filter, "action", "com.google.firebase.MESSAGING_EVENT")));
   if (!messaging.length) issues.push("FCM messaging service intent is missing");
+  if (!messaging.some((service) => service.attrs["android:name"] === PRODUCT_MESSAGING_SERVICE)) {
+    issues.push(`Product FCM messaging service (${PRODUCT_MESSAGING_SERVICE}) is missing`);
+  }
   if (messaging.some((service) => booleanAttribute(service.attrs["android:exported"], true))) {
     issues.push("FCM messaging service must not be exported");
   }
@@ -196,7 +276,7 @@ export async function inspectAndroidApk({
   const report = {
     kind: "yurumeet.android-apk-inspection@v1",
     apk: file,
-    sha256: createHash("sha256").update(await readFile(file)).digest("hex"),
+    sha256: await sha256File(file),
     expected: { bundleId: identity.bundleId, version, schemes, appLibrary },
     signature: "unknown",
     icons: [],
@@ -206,6 +286,9 @@ export async function inspectAndroidApk({
     limits: "Static inspection only; authorized signer, device, OIDC, push delivery, store and deployed service are not verified.",
   };
   const executable = (name) => path.join(path.resolve(buildTools), name + (process.platform === "win32" ? name === "apksigner" ? ".bat" : ".exe" : ""));
+  const useAapt2 = run === processClient && !existsSync(executable("aapt")) && existsSync(executable("aapt2"));
+  const aaptBin = executable(useAapt2 ? "aapt2" : "aapt");
+  const xmlTreeArgs = (xmlPath) => (useAapt2 ? ["dump", "xmltree", file, "--file", xmlPath] : ["dump", "xmltree", file, xmlPath]);
   function command(program, args, binary = false) {
     const result = run(program, args, binary);
     if (!result || !Number.isInteger(result.status)) throw new Error(`${path.basename(program)} did not return an exit status`);
@@ -216,14 +299,14 @@ export async function inspectAndroidApk({
     if (result.status !== 0) throw new Error(`${path.basename(program)} exited ${result.status}: ${String(result.stderr ?? "").slice(0, 1000)}`);
     return result.stdout;
   }
-  const badging = String(success(executable("aapt"), ["dump", "badging", file]));
+  const badging = String(success(aaptBin, ["dump", "badging", file]));
   const packageLine = /^package: name='([^']+)'[^\n]* versionName='([^']+)'/mu.exec(badging);
   if (!packageLine || packageLine[1] !== identity.bundleId || packageLine[2] !== version) {
     report.issues.push("APK package or version does not match product source");
     return { ...report, ok: false };
   }
   report.issues.push(...manifestIssues(
-    String(success(executable("aapt"), ["dump", "xmltree", file, "AndroidManifest.xml"])),
+    String(success(aaptBin, xmlTreeArgs("AndroidManifest.xml"))),
     schemes,
     { allowDebuggable },
   ));
@@ -234,14 +317,35 @@ export async function inspectAndroidApk({
   if (requireSigned && report.signature !== "verified") report.issues.push("A verified APK signature is required");
   const aligned = command(executable("zipalign"), ["-c", "-P", "16", "4", file]);
   if (aligned.status !== 0) report.issues.push("APK ZIP entries are not 16 KiB aligned");
-  const entries = String(success(executable("aapt"), ["list", file])).split(/\r?\n/u).filter(Boolean);
+  const entriesRaw = useAapt2
+    ? String(success("unzip", ["-Z1", file]))
+    : String(success(aaptBin, ["list", file]));
+  const entries = entriesRaw.split(/\r?\n/u).filter(Boolean);
 
-  // Verify product launcher icons replaced the Tauri default template.
+  // Verify effective adaptive launcher icon references product mipmap foreground
+  // (rather than Tauri's template vector drawable), and verify all checked-in
+  // product launcher PNGs are packaged verbatim.
+  const resourcesDump = String(success(aaptBin, ["dump", "resources", file]));
+  const resourceMap = parseResourceMap(resourcesDump);
   if (!entries.includes("res/mipmap-anydpi-v26/ic_launcher.xml")) {
     report.issues.push("Adaptive launcher icon XML (res/mipmap-anydpi-v26/ic_launcher.xml) is missing");
+  } else {
+    report.issues.push(
+      ...adaptiveIconIssues(
+        String(success(aaptBin, xmlTreeArgs("res/mipmap-anydpi-v26/ic_launcher.xml"))),
+        "res/mipmap-anydpi-v26/ic_launcher.xml",
+        resourceMap,
+      ),
+    );
   }
-  if (entries.some((entry) => /^res\/drawable(?:-v\d+)?\/ic_launcher_foreground\.xml$/u.test(entry))) {
-    report.issues.push("Default template vector launcher foreground drawable is still packaged");
+  if (entries.includes("res/mipmap-anydpi-v26/ic_launcher_round.xml")) {
+    report.issues.push(
+      ...adaptiveIconIssues(
+        String(success(aaptBin, xmlTreeArgs("res/mipmap-anydpi-v26/ic_launcher_round.xml"))),
+        "res/mipmap-anydpi-v26/ic_launcher_round.xml",
+        resourceMap,
+      ),
+    );
   }
   for (const icon of PRODUCT_LAUNCHER_ICONS) {
     const entry = entries.find((candidate) => icon.pattern.test(candidate));
@@ -284,23 +388,43 @@ export async function inspectAndroidApk({
     for (const [index, name] of libraries.entries()) {
       const entry = /^lib\/([^/]+)\/[A-Za-z0-9_.+-]+\.so$/u.exec(name);
       if (!entry || !machines[entry[1]]) { report.issues.push(`Unsupported native library entry: ${name}`); continue; }
-      const bytes = success("unzip", ["-p", file, name], true);
       const extracted = path.join(scratch, `${index}.so`);
-      await writeFile(extracted, bytes, { mode: 0o600, flag: "wx" });
+      let sha256;
+      if (run === processClient) {
+        // Stream unstripped debug JNI libraries straight to disk so libraries
+        // larger than 64 MiB never hit spawnSync maxBuffer limits.
+        streamUnzipEntryToFile(file, name, extracted);
+        sha256 = await sha256File(extracted);
+      } else {
+        const bytes = success("unzip", ["-p", file, name], true);
+        await writeFile(extracted, bytes, { mode: 0o600, flag: "wx" });
+        sha256 = createHash("sha256").update(bytes).digest("hex");
+      }
       const elf = String(success(readelf, ["-W", "-h", "-l", extracted]));
       const machine = /^\s*Machine:\s*(.+)$/mu.exec(elf)?.[1]?.trim();
       const loads = elf.split(/\r?\n/u).filter((line) => /^\s*LOAD\s/u.test(line)).map((line) => line.trim().split(/\s+/u));
+      const requires16k = SIXTY_FOUR_BIT_ABIS.has(entry[1]);
+      const minAlignment = requires16k ? 16384n : 4096n;
       const loadAligned = loads.length > 0 && loads.every((row) => {
         const align = row.at(-1);
         if (![row[1], row[2], align].every((value) => /^0x[0-9a-f]+$/iu.test(value ?? ""))) return false;
         const size = BigInt(align);
-        return size >= 16384n && size % 16384n === 0n && BigInt(row[1]) % size === BigInt(row[2]) % size;
+        const validSize = requires16k
+          ? size >= minAlignment && size % minAlignment === 0n
+          : size >= minAlignment && (size & (size - 1n)) === 0n;
+        return validSize && BigInt(row[1]) % size === BigInt(row[2]) % size;
       });
-      if (machine !== machines[entry[1]] || !loadAligned) report.issues.push(`Invalid native machine or 16 KiB LOAD alignment: ${name}`);
-      report.native.push({ entry: name, machine, loadAligned, sha256: createHash("sha256").update(bytes).digest("hex") });
+      if (machine !== machines[entry[1]] || !loadAligned) {
+        report.issues.push(
+          requires16k
+            ? `Invalid native machine or 16 KiB LOAD alignment: ${name}`
+            : `Invalid native machine or 4 KiB LOAD alignment: ${name}`,
+        );
+      }
+      report.native.push({ entry: name, machine, loadAligned, sha256 });
     }
   } finally { await rm(scratch, { recursive: true, force: true }); }
-  if (createHash("sha256").update(await readFile(file)).digest("hex") !== report.sha256) report.issues.push("APK changed during inspection");
+  if (await sha256File(file) !== report.sha256) report.issues.push("APK changed during inspection");
   return { ...report, ok: report.issues.length === 0 };
 }
 

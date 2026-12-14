@@ -26,15 +26,22 @@ export function createProductMobilePushPluginModule(
   adapters: ProductMobilePushTauriAdapters = defaultAdapters,
 ): TauriMobilePushPluginModule {
   const retainedCleanups = new Set<() => Promise<void>>();
+  let draining = false;
 
   async function drainRetainedCleanups(): Promise<void> {
-    for (const cleanup of [...retainedCleanups]) {
-      try {
-        await cleanup();
-        retainedCleanups.delete(cleanup);
-      } catch {
-        // Keep the unlisten handle retained until native cleanup succeeds.
+    if (draining || retainedCleanups.size === 0) return;
+    draining = true;
+    try {
+      for (const cleanup of [...retainedCleanups]) {
+        try {
+          await cleanup();
+          retainedCleanups.delete(cleanup);
+        } catch {
+          // Keep the unlisten handle retained until native cleanup succeeds.
+        }
       }
+    } finally {
+      draining = false;
     }
   }
 
@@ -52,11 +59,15 @@ export function createProductMobilePushPluginModule(
       return readToken(result);
     },
     async unregister() {
-      await drainRetainedCleanups();
-      await adapters.invoke(`${COMMAND_PREFIX}unregister`);
+      // Dispatch provider unregistration immediately so a stalled retained
+      // listener cleanup can never delay or reorder unregister after a newer
+      // sign-in's getToken().
+      const unregisterCall = adapters.invoke(`${COMMAND_PREFIX}unregister`);
+      void drainRetainedCleanups();
+      await unregisterCall;
     },
     async onNotificationReceived(handler) {
-      await drainRetainedCleanups();
+      void drainRetainedCleanups();
       return await addActivatedListener<TauriMobilePushNotification>(
         adapters,
         "notification-received",
@@ -65,7 +76,7 @@ export function createProductMobilePushPluginModule(
       );
     },
     async onNotificationTapped(handler) {
-      await drainRetainedCleanups();
+      void drainRetainedCleanups();
       return await addActivatedListener<TauriMobilePushNotification>(
         adapters,
         "notification-tapped",
@@ -74,7 +85,7 @@ export function createProductMobilePushPluginModule(
       );
     },
     async onTokenRefresh(handler) {
-      await drainRetainedCleanups();
+      void drainRetainedCleanups();
       return await addActivatedListener(
         adapters,
         "token-refresh",
@@ -105,12 +116,21 @@ async function addActivatedListener<
   );
   let listenerUnregistered = false;
   let eventDeactivated = false;
+  let pendingUnregister: Promise<void> | undefined;
   const unregisterListener = async () => {
     disposed = true;
-    if (!listenerUnregistered) {
-      await unregisterListenerWithRetry(listener);
-      listenerUnregistered = true;
+    if (listenerUnregistered) return;
+    if (!pendingUnregister) {
+      pendingUnregister = unregisterListenerWithRetry(listener)
+        .then(() => {
+          listenerUnregistered = true;
+          retainedCleanups.delete(unregisterListener);
+        })
+        .finally(() => {
+          pendingUnregister = undefined;
+        });
     }
+    await pendingUnregister;
   };
   try {
     await setEventActive(adapters, event, true);
@@ -128,7 +148,12 @@ async function addActivatedListener<
 
   return {
     async unregister() {
-      await unregisterListener();
+      try {
+        await unregisterListener();
+      } catch (error) {
+        retainedCleanups.add(unregisterListener);
+        throw error;
+      }
       if (!eventDeactivated) {
         await deactivateEventWithRetry(adapters, event);
         eventDeactivated = true;

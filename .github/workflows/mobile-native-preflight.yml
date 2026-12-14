@@ -110,7 +110,7 @@ jobs:
         run: cargo install cargo-audit --version 0.22.2 --locked
 
       - name: Audit the mobile Cargo lockfile
-        # Remaining 2 advisories are locked transitively by tauri-plugin-stronghold 2.3.1
+        # Remaining 2 advisories are locked transitively by tauri-plugin-stronghold 2.4.0
         # (no upstream compatible upgrade yet):
         # - RUSTSEC-2026-0387: crypto-bigint 0.5.5 timing variability (requires >=0.7.6)
         # - RUSTSEC-2026-0620: curve25519-dalek 4.1.3 AVX-512 x86_64 backend bug
@@ -298,23 +298,70 @@ jobs:
         working-directory: yurumeet-mobile
         run: |
           set -euo pipefail
-          app_bundle="$(find src-tauri/gen/apple -type d -name '*.app' | sort | head -n 1)"
-          test -n "${app_bundle}"
-          test -f "${app_bundle}/Info.plist"
-          echo "Inspecting iOS simulator bundle: ${app_bundle}"
-          plist_json="$(plutil -convert json -o - "${app_bundle}/Info.plist")"
-          PLIST_JSON="${plist_json}" APP_BUNDLE="${app_bundle}" bun -e '
+          bun -e '
             import { createHash } from "node:crypto";
             import { existsSync, readdirSync, readFileSync } from "node:fs";
             import path from "node:path";
             import { spawnSync } from "node:child_process";
 
-            const plist = JSON.parse(process.env.PLIST_JSON);
-            const appBundle = process.env.APP_BUNDLE;
             const fail = (message) => { console.error("FAIL:", message); process.exit(1); };
+
+            function findAppBundles(dir) {
+              const found = [];
+              if (!existsSync(dir)) return found;
+              for (const entry of readdirSync(dir, { withFileTypes: true })) {
+                const full = path.join(dir, entry.name);
+                if (!entry.isDirectory()) continue;
+                if (entry.name.endsWith(".app")) {
+                  found.push(full);
+                  continue;
+                }
+                found.push(...findAppBundles(full));
+              }
+              return found;
+            }
+
+            const bundles = findAppBundles("src-tauri/gen/apple/build").sort();
+            if (bundles.length !== 1) {
+              fail(`Expected exactly 1 built .app bundle under src-tauri/gen/apple/build, found ${bundles.length}: ${bundles.join(", ") || "none"}`);
+            }
+            const appBundle = bundles[0];
+            const infoPlistPath = path.join(appBundle, "Info.plist");
+            if (!existsSync(infoPlistPath)) {
+              fail(`Missing Info.plist in ${appBundle}`);
+            }
+            console.log(`Inspecting iOS simulator bundle: ${appBundle}`);
+            const plutil = spawnSync("plutil", ["-convert", "json", "-o", "-", infoPlistPath], { encoding: "utf8" });
+            if (plutil.status !== 0) {
+              fail(`plutil failed: ${plutil.stderr}`);
+            }
+            const plist = JSON.parse(plutil.stdout);
 
             if (plist.CFBundleIdentifier !== "com.yurumeet") {
               fail(`Unexpected CFBundleIdentifier: ${plist.CFBundleIdentifier}`);
+            }
+            if (plist.DTPlatformName !== "iphonesimulator") {
+              fail(`Expected DTPlatformName=iphonesimulator, got ${plist.DTPlatformName}`);
+            }
+            const platforms = Array.isArray(plist.CFBundleSupportedPlatforms) ? plist.CFBundleSupportedPlatforms : [];
+            if (!platforms.includes("iPhoneSimulator")) {
+              fail(`CFBundleSupportedPlatforms missing iPhoneSimulator: ${JSON.stringify(platforms)}`);
+            }
+            if (plist.MinimumOSVersion !== "15.4") {
+              fail(`Expected MinimumOSVersion=15.4, got ${plist.MinimumOSVersion}`);
+            }
+            const executableName = plist.CFBundleExecutable;
+            if (typeof executableName !== "string" || !executableName.trim()) {
+              fail("CFBundleExecutable is missing");
+            }
+            const executablePath = path.join(appBundle, executableName);
+            if (!existsSync(executablePath)) {
+              fail(`App executable not found: ${executablePath}`);
+            }
+            const lipo = spawnSync("lipo", ["-archs", executablePath], { encoding: "utf8" });
+            const archs = lipo.status === 0 ? lipo.stdout.trim().split(/\s+/u).filter(Boolean) : [];
+            if (!archs.includes("arm64")) {
+              fail(`Expected arm64 simulator architecture in ${executablePath}, got: ${lipo.stdout} ${lipo.stderr}`);
             }
             const schemes = (plist.CFBundleURLTypes ?? []).flatMap((entry) => entry.CFBundleURLSchemes ?? []);
             if (!schemes.includes("yurume")) {
@@ -387,7 +434,11 @@ jobs:
               }
             }
             console.log("OK iOS simulator bundle verified:", {
+              appBundle,
               bundleId: plist.CFBundleIdentifier,
+              platform: plist.DTPlatformName,
+              minimumOSVersion: plist.MinimumOSVersion,
+              archs,
               schemes,
               apnsEnvironment: plist.TakosApnsEnvironment,
               syncedIcons: srcPngs.length,

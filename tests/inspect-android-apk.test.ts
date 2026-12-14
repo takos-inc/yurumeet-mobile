@@ -40,10 +40,31 @@ const manifest = `E: manifest
         E: data
           A: android:scheme(0x01010027)="yurume"
     E: service
+      A: android:name(0x01010003)="jp.takos.mobile.push.TakosFirebaseMessagingService"
       A: android:exported(0x01010010)=(type 0x12)0x0
       E: intent-filter
         E: action
           A: android:name(0x01010003)="com.google.firebase.MESSAGING_EVENT"
+`;
+
+const defaultResources = [
+  "spec resource 0x7f050000 com.yurumeet:color/ic_launcher_background: flags=0x00000000",
+  "spec resource 0x7f070001 com.yurumeet:drawable/ic_launcher_foreground: flags=0x00000100",
+  "spec resource 0x7f0c0001 com.yurumeet:mipmap/ic_launcher_foreground: flags=0x00000100",
+].join("\n") + "\n";
+
+const productAdaptiveIconXml = `E: adaptive-icon (line=2)
+  E: background (line=3)
+    A: android:drawable(0x01010199)=@0x7f050000
+  E: foreground (line=4)
+    A: android:drawable(0x01010199)=@0x7f0c0001
+`;
+
+const templateAdaptiveIconXml = `E: adaptive-icon (line=2)
+  E: background (line=3)
+    A: android:drawable(0x01010199)=@0x7f050000
+  E: foreground (line=4)
+    A: android:drawable(0x01010199)=@0x7f070001
 `;
 
 const defaultEntries = [
@@ -54,14 +75,17 @@ const defaultEntries = [
   "res/mipmap-xxxhdpi-v4/ic_launcher_round.png",
 ].join("\n") + "\n";
 
-const elf = "  Machine: AArch64\n  LOAD 0x000000 0x000000 0x000000 0x001000 0x001000 R E 0x4000\n";
+const elf64 = "  Machine: AArch64\n  LOAD 0x000000 0x000000 0x000000 0x001000 0x001000 R E 0x4000\n";
+const elfArm32 = "  Machine: ARM\n  LOAD 0x000000 0x000000 0x000000 0x001000 0x001000 R E 0x1000\n";
 type Reply = { status: number; stdout: string | Buffer; stderr?: string };
 
 async function fixture(
   change: Partial<{
     manifest: string;
     entries: string;
-    elf: string;
+    resources: string;
+    adaptiveIconXml: string;
+    elf: string | ((index: number) => string);
     signature: Reply;
     badging: string;
     align: number;
@@ -75,11 +99,17 @@ async function fixture(
   await writeFile(apk, "portable process fixture; not an actual APK");
   const calls: string[][] = [];
   const extracted: string[] = [];
+  let elfCall = 0;
   const run = (file: string, args: string[]): Reply => {
     calls.push([path.basename(file), ...args]);
     if (file.endsWith("aapt")) {
       if (args[0] === "list") return { status: 0, stdout: change.entries ?? defaultEntries };
-      if (args[1] === "xmltree") return { status: 0, stdout: change.manifest ?? manifest };
+      if (args[1] === "resources") return { status: 0, stdout: change.resources ?? defaultResources };
+      if (args[1] === "xmltree") {
+        const target = args.at(-1);
+        if (target === "AndroidManifest.xml") return { status: 0, stdout: change.manifest ?? manifest };
+        return { status: 0, stdout: change.adaptiveIconXml ?? productAdaptiveIconXml };
+      }
       return {
         status: 0,
         stdout: change.badging ?? "package: name='com.yurumeet' versionCode='1' versionName='0.1.0'\nnative-code: 'arm64-v8a'\n",
@@ -101,15 +131,20 @@ async function fixture(
       const output = args.at(-1)!;
       extracted.push(output);
       expect(readFileSync(output).toString()).toBe("fixture native bytes");
-      return { status: 0, stdout: change.elf ?? elf };
+      const out = typeof change.elf === "function" ? change.elf(elfCall++) : (change.elf ?? elf64);
+      return { status: 0, stdout: out };
     }
     throw new Error(`Unexpected process ${file}`);
   };
   return { apk, buildTools: root, allowDebuggable: change.allowDebuggable, run, calls, extracted };
 }
 
-test("static inspection verifies identity, scheme, backup/camera hardening, product icons, and cleans extracted files", async () => {
-  const input = await fixture();
+test("static inspection verifies identity, scheme, backup/camera hardening, product icons, unused template drawables, and cleans extracted files", async () => {
+  // Unused Tauri template drawable-v24/ic_launcher_foreground.xml in debug APK must not fail
+  // when adaptive icon XML resolves to mipmap/ic_launcher_foreground.
+  const input = await fixture({
+    entries: defaultEntries + "res/drawable-v24/ic_launcher_foreground.xml\n",
+  });
   const report = await inspectAndroidApk(input);
   expect(report.ok).toBe(true);
   expect(report.kind).toBe("yurumeet.android-apk-inspection@v1");
@@ -133,7 +168,7 @@ test("debuggable APK fails by default and passes only when --allow-debuggable is
   expect(debugAllowed.ok).toBe(true);
 });
 
-test("allowBackup enabled, required camera feature, wrong scheme, or template icons are rejected", async () => {
+test("allowBackup enabled, required camera feature, wrong scheme, missing product FCM service, or template launcher icons are rejected", async () => {
   const backupReport = await inspectAndroidApk(
     await fixture({ manifest: manifest.replace("A: android:allowBackup(0x01010280)=(type 0x12)0x0", "") }),
   );
@@ -157,15 +192,45 @@ test("allowBackup enabled, required camera feature, wrong scheme, or template ic
   expect(schemeReport.ok).toBe(false);
   expect(schemeReport.issues.join(" ")).toContain("scheme yurume");
 
-  const templateVectorReport = await inspectAndroidApk(
-    await fixture({ entries: defaultEntries + "res/drawable-v24/ic_launcher_foreground.xml\n" }),
+  const fallbackFcmReport = await inspectAndroidApk(
+    await fixture({
+      manifest: manifest.replace(
+        "jp.takos.mobile.push.TakosFirebaseMessagingService",
+        "com.google.firebase.messaging.FirebaseMessagingService",
+      ),
+    }),
   );
-  expect(templateVectorReport.ok).toBe(false);
-  expect(templateVectorReport.issues.join(" ")).toContain("template vector launcher foreground");
+  expect(fallbackFcmReport.ok).toBe(false);
+  expect(fallbackFcmReport.issues.join(" ")).toContain("TakosFirebaseMessagingService");
+
+  const templateIconReport = await inspectAndroidApk(
+    await fixture({ adaptiveIconXml: templateAdaptiveIconXml }),
+  );
+  expect(templateIconReport.ok).toBe(false);
+  expect(templateIconReport.issues.join(" ")).toContain("mipmap/ic_launcher_foreground");
 
   const modifiedIconReport = await inspectAndroidApk(
     await fixture({ iconOverride: { "res/mipmap-xxxhdpi-v4/ic_launcher.png": Buffer.from("not-the-product-icon") } }),
   );
   expect(modifiedIconReport.ok).toBe(false);
   expect(modifiedIconReport.issues.join(" ")).toContain("launcher icon");
+});
+
+test("16 KiB alignment is enforced on 64-bit ABIs while 32-bit ABIs allow 4 KiB LOAD alignment", async () => {
+  const multiAbi = await inspectAndroidApk(
+    await fixture({
+      badging: "package: name='com.yurumeet' versionCode='1' versionName='0.1.0'\nnative-code: 'arm64-v8a' 'armeabi-v7a'\n",
+      entries: defaultEntries + "lib/armeabi-v7a/libyurumeet_mobile_lib.so\n",
+      elf: (index) => (index === 0 ? elf64 : elfArm32),
+    }),
+  );
+  expect(multiAbi.ok).toBe(true);
+
+  const bad64 = await inspectAndroidApk(
+    await fixture({
+      elf: "  Machine: AArch64\n  LOAD 0x000000 0x000000 0x000000 0x001000 0x001000 R E 0x1000\n",
+    }),
+  );
+  expect(bad64.ok).toBe(false);
+  expect(bad64.issues.join(" ")).toContain("16 KiB");
 });
