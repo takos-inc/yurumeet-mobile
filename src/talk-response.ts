@@ -239,17 +239,29 @@ export const SENT_MESSAGE_RESPONSE: WireDecoder<TalkMessage> = {
 };
 
 export function sentMessageResponse(content: string, attachments: readonly TalkMessageAttachment[], sender?: string): WireDecoder<TalkMessage> {
-  if (!attachments.length) return SENT_MESSAGE_RESPONSE;
-  if (!sender) throw new Error("添付の送信者を確認できませんでした。トークを更新してください。");
+  const normalizedContent = content.trim();
   const expected = attachments.map(item => ({ ...item }));
-  return { document: "Yurumeet sent message attachments", decode(value) {
-    const parsed = SENT_MESSAGE_RESPONSE.decode(value);
-    if (parsed.sender.ap_id !== sender || parsed.content !== content.trim() || parsed.attachments?.length !== expected.length ||
-      expected.some((item, index) => Object.entries(item).some(([key, value]) => parsed.attachments?.[index]?.[key] !== value))) {
-      throw new Error("Sent message acknowledgment does not match the submitted author, text and attachments");
-    }
-    return parsed;
-  } };
+  if (expected.length > 0 && !sender) {
+    throw new Error("添付の送信者を確認できませんでした。トークを更新してください。");
+  }
+  return {
+    document: expected.length ? "Yurumeet sent message attachments" : "Yurumeet sent message",
+    decode(value) {
+      const parsed = SENT_MESSAGE_RESPONSE.decode(value);
+      const senderMatches = sender === undefined || parsed.sender.ap_id === sender;
+      const contentMatches = parsed.content === normalizedContent;
+      const attachmentsMatch = expected.length === 0
+        ? (parsed.attachments?.length ?? 0) === 0
+        : parsed.attachments?.length === expected.length &&
+          !expected.some((item, index) => Object.entries(item).some(([key, value]) => parsed.attachments?.[index]?.[key] !== value));
+      if (!senderMatches || !contentMatches || !attachmentsMatch) {
+        throw new Error(expected.length
+          ? "Sent message acknowledgment does not match the submitted author, text and attachments"
+          : "Sent message acknowledgment does not match the submitted author and text");
+      }
+      return parsed;
+    },
+  };
 }
 
 export const READ_RESPONSE: WireDecoder<void> = {

@@ -41,7 +41,7 @@ test("an unknown send cannot POST the same retained draft again before message r
     return Response.json({ messages: [] });
   }) as unknown as typeof fetch;
   const c = createTalkController({
-    observedMessageIds: () => c.state().messages.map(message => message.id), session, refreshHome: async () => {} });
+    observedMessageIds: () => c.state().messages.map(message => message.id), session, actorApId: "me", refreshHome: async () => {} });
   await c.open(alice);
   c.setDraft("Keep this message");
   await c.send();
@@ -92,6 +92,7 @@ test("an API-root change retires the prior conversation POST even with identical
   const c = createTalkController({
     observedMessageIds: () => c.state().messages.map(message => message.id),
     session: { ...session, apiBaseUrl: session.hostUrl + "/api/a" },
+    actorApId: "me",
     refreshHome: async () => {},
   });
   await c.open(alice);
@@ -180,7 +181,7 @@ test("successful explicit read restores sending without automatically resending 
     return page();
   }) as unknown as typeof fetch;
   const c = createTalkController({
-    observedMessageIds: () => c.state().messages.map(message => message.id), session, refreshHome: async () => {} });
+    observedMessageIds: () => c.state().messages.map(message => message.id), session, actorApId: "me", refreshHome: async () => {} });
   await c.open(alice);
   c.setDraft("Maybe sent");
   await c.send();
@@ -212,7 +213,7 @@ test("failed recovery GET cannot unlock an unknown send or erase a newer draft",
     return failRead ? new Response("failed read", { status: 500 }) : page();
   }) as unknown as typeof fetch;
   const c = createTalkController({
-    observedMessageIds: () => c.state().messages.map(message => message.id), session, refreshHome: async () => {} });
+    observedMessageIds: () => c.state().messages.map(message => message.id), session, actorApId: "me", refreshHome: async () => {} });
   await c.open(alice);
   c.setDraft("Maybe sent");
   await c.send();
@@ -250,7 +251,7 @@ test("a read begun before send failure cannot clear the later unknown outcome", 
     });
   }) as unknown as typeof fetch;
   const c = createTalkController({
-    observedMessageIds: () => c.state().messages.map(message => message.id), session, refreshHome: async () => {} });
+    observedMessageIds: () => c.state().messages.map(message => message.id), session, actorApId: "me", refreshHome: async () => {} });
   await c.open(alice);
   c.setDraft("Maybe sent");
   const sending = c.send();
@@ -293,7 +294,7 @@ for (const status of [408, 500, 502, 503, 504])
       return page();
     }) as unknown as typeof fetch;
     const c = createTalkController({
-    observedMessageIds: () => c.state().messages.map(message => message.id), session, refreshHome: async () => {} });
+    observedMessageIds: () => c.state().messages.map(message => message.id), session, actorApId: "me", refreshHome: async () => {} });
     await c.open(alice);
     c.setDraft("Maybe sent");
     await c.send();
@@ -320,7 +321,7 @@ test("a known rejection permits a deliberately edited next attempt", async () =>
     return page();
   }) as unknown as typeof fetch;
   const c = createTalkController({
-    observedMessageIds: () => c.state().messages.map(message => message.id), session, refreshHome: async () => {} });
+    observedMessageIds: () => c.state().messages.map(message => message.id), session, actorApId: "me", refreshHome: async () => {} });
   await c.open(alice);
   c.setDraft("Rejected");
   await c.send();
@@ -341,7 +342,7 @@ test("unknown state belongs to type plus AP ID and cannot contaminate a differen
     if (init?.method === "POST") {
       if (path.startsWith("/api/communities/")) {
         groupSends++;
-        return Response.json({ message: wireMessage("group") });
+        return Response.json({ message: wireMessage("group", "Group text") });
       }
       userSends++;
       return Response.json({ message: null });
@@ -349,7 +350,7 @@ test("unknown state belongs to type plus AP ID and cannot contaminate a differen
     return page();
   }) as unknown as typeof fetch;
   const c = createTalkController({
-    observedMessageIds: () => c.state().messages.map(message => message.id), session, refreshHome: async () => {} });
+    observedMessageIds: () => c.state().messages.map(message => message.id), session, actorApId: "me", refreshHome: async () => {} });
   await c.open(alice);
   c.setDraft("User pending");
   await c.send();
@@ -385,7 +386,7 @@ test("Back aborts a pending view read but does not cancel its conversation-owned
     });
   }) as unknown as typeof fetch;
   const c = createTalkController({
-    observedMessageIds: () => c.state().messages.map(message => message.id), session, refreshHome: async () => {} });
+    observedMessageIds: () => c.state().messages.map(message => message.id), session, actorApId: "me", refreshHome: async () => {} });
   await c.open(alice);
   c.setDraft("Sending");
   const sending = c.send(),

@@ -22,9 +22,8 @@ export const productAdapter: MobileProductAdapter = {
   acceptedConnectProducts: ["yurume", "yurucommu", "yurumeet"],
   urlPlaceholder: "https://your-yurumeet.example",
   primaryActionLabel: "つなぐ",
-  // Yurumeet brand red, kept equal to the accent declared in
-  // `yurumeet/src/styles.css`.
-  accentColor: "#ff3b3b",
+  // WCAG AA accessible Yurumeet brand red (5.59:1 contrast with white text).
+  accentColor: "#c92329",
   mobileScheme: "yurume",
   // A link for another saved server shows it and waits for the user to
   // switch; it never changes the account in use by itself.

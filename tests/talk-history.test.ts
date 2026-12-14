@@ -61,7 +61,7 @@ function stub(
 }
 function subject(refreshHome = async () => {}) {
   const value = createTalkController({
-    observedMessageIds: () => value.state().messages.map(message => message.id), session, refreshHome });
+    observedMessageIds: () => value.state().messages.map(message => message.id), session, actorApId: "me", refreshHome });
   subjects.push(value);
   return value;
 }
@@ -206,7 +206,7 @@ test("held older page coalesces repeated clicks and preserves concurrent ACK and
       return ack(init);
     }
     if (init?.method === "POST")
-      return Response.json({ message: row(61) }, { status: 201 });
+      return Response.json({ message: { ...row(61), content: "Submitted", sender: { ap_id: "me", preferred_username: "me", name: "Me" } } }, { status: 201 });
     if (url.searchParams.has("before")) {
       olderReads++;
       return held.promise;

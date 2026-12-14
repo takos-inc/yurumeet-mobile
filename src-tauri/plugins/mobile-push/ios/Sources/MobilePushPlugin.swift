@@ -1,6 +1,5 @@
 import Foundation
 import ObjectiveC
-import Security
 import Tauri
 import UIKit
 import UserNotifications
@@ -101,7 +100,21 @@ private final class PushNotificationCenterDelegate: NSObject,
     UNUserNotificationCenterDelegate
 {
     static let shared = PushNotificationCenterDelegate()
-    var forwardedDelegate: UNUserNotificationCenterDelegate?
+    private let delegateLock = NSLock()
+    private var _forwardedDelegate: UNUserNotificationCenterDelegate?
+
+    var forwardedDelegate: UNUserNotificationCenterDelegate? {
+        get {
+            delegateLock.lock()
+            defer { delegateLock.unlock() }
+            return _forwardedDelegate
+        }
+        set {
+            delegateLock.lock()
+            _forwardedDelegate = newValue
+            delegateLock.unlock()
+        }
+    }
 
     func userNotificationCenter(
         _ center: UNUserNotificationCenter,
@@ -114,6 +127,12 @@ private final class PushNotificationCenterDelegate: NSObject,
             MobilePushPlugin.instance?.publishNotification(
                 event: notificationReceivedEvent,
                 content: notification.request.content)
+            if #available(iOS 14.0, *) {
+                completionHandler([.banner, .list, .sound, .badge])
+            } else {
+                completionHandler([.alert, .sound, .badge])
+            }
+            return
         }
         if let forwarded = forwardedDelegate,
            forwarded.responds(
@@ -159,7 +178,21 @@ private final class PushNotificationCenterDelegate: NSObject,
 
 @objc(MobilePushPlugin)
 public final class MobilePushPlugin: Plugin {
-    fileprivate static var instance: MobilePushPlugin?
+    private static let instanceLock = NSLock()
+    private static var _instance: MobilePushPlugin?
+
+    fileprivate static var instance: MobilePushPlugin? {
+        get {
+            instanceLock.lock()
+            defer { instanceLock.unlock() }
+            return _instance
+        }
+        set {
+            instanceLock.lock()
+            _instance = newValue
+            instanceLock.unlock()
+        }
+    }
 
     private let stateLock = NSLock()
     private var activatedEvents: Set<String> = []
@@ -244,7 +277,7 @@ public final class MobilePushPlugin: Plugin {
         pending = pendingEvents.removeValue(forKey: request.event) ?? []
         stateLock.unlock()
         for payload in pending {
-            trigger(request.event, data: payload)
+            emitEvent(request.event, payload: payload)
         }
         invoke.resolve()
     }
@@ -376,7 +409,17 @@ public final class MobilePushPlugin: Plugin {
             pendingEvents[event] = queue
         }
         stateLock.unlock()
-        if shouldTrigger { trigger(event, data: payload) }
+        if shouldTrigger { emitEvent(event, payload: payload) }
+    }
+
+    private func emitEvent(_ event: String, payload: JSObject) {
+        if Thread.isMainThread {
+            trigger(event, data: payload)
+        } else {
+            DispatchQueue.main.async { [weak self] in
+                self?.trigger(event, data: payload)
+            }
+        }
     }
 
     private func tokenPayload(_ token: String, environment: String) -> JSObject {
@@ -407,13 +450,35 @@ private func coercePushValue(_ value: Any) -> JSValue? {
     }
 }
 
+private let cachedApnsEnvironment: String? = resolveApnsEnvironment()
+
 private func apnsEnvironment() -> String? {
-    guard let task = SecTaskCreateFromSelf(nil),
-          let value = SecTaskCopyValueForEntitlement(
-              task, "aps-environment" as CFString, nil) as? String else {
-        return nil
+    cachedApnsEnvironment
+}
+
+private func resolveApnsEnvironment() -> String? {
+    if let url = Bundle.main.url(
+           forResource: "embedded", withExtension: "mobileprovision"),
+       let data = try? Data(contentsOf: url),
+       let start = data.range(of: Data("<?xml".utf8)),
+       let end = data.range(
+           of: Data("</plist>".utf8), in: start.lowerBound..<data.endIndex),
+       let plist = (try? PropertyListSerialization.propertyList(
+           from: data.subdata(in: start.lowerBound..<end.upperBound),
+           format: nil)) as? [String: Any],
+       let entitlements = plist["Entitlements"] as? [String: Any],
+       let value = entitlements["aps-environment"] as? String {
+        return mapApnsEnvironment(value)
     }
-    switch value {
+    if let configured = Bundle.main.object(
+           forInfoDictionaryKey: "TakosApnsEnvironment") as? String {
+        return mapApnsEnvironment(configured)
+    }
+    return nil
+}
+
+private func mapApnsEnvironment(_ raw: String) -> String? {
+    switch raw {
     case "development":
         return "sandbox"
     case "production":

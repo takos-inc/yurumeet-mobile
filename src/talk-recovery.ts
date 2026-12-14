@@ -289,6 +289,11 @@ export function createTalkRecoveryStore(options: {
         live();
         const key = await storageKey();
         live();
+        if (snapshot.length === 0) {
+          const existing = await storageOperation(() => store.get(key));
+          live();
+          if (existing === undefined) return;
+        }
         const raw = JSON.stringify({ version: 1, scope: key, savedAt, expiresAt, drafts: snapshot });
         bounded(raw);
         if (currentTime() >= expiresAt) throw new TalkRecoveryError("expired");
@@ -306,7 +311,10 @@ export function createTalkRecoveryStore(options: {
         live();
         if (raw === undefined) return null;
         const time = currentTime(), data = snapshotHeader(raw, key, time);
-        if (time >= data.expiresAt) throw new TalkRecoveryError("expired");
+        if (time >= data.expiresAt) {
+          if (Array.isArray(data.drafts) && data.drafts.length === 0) return null;
+          throw new TalkRecoveryError("expired");
+        }
         return verifiedDrafts(data.drafts, time);
       });
     },

@@ -94,6 +94,7 @@ function controller(options: {
   const subject = createTalkController({
     observedMessageIds: () => subject.state().messages.map(message => message.id),
     session: options.initialSession ?? session,
+    actorApId: "me",
     refreshHome,
   });
   return { subject, refreshHome };
@@ -578,6 +579,7 @@ test("session replacement through ABA and dispose invalidate every captured call
   subject.updateSession(nextSession);
   expect(subject.state()).toMatchObject({ selected: undefined, content: "", messages: [], loading: false, sending: false, error: "" });
   subject.updateSession(session);
+  subject.updateActor("me");
   const currentRead = subject.open(alice);
   oldSend.resolve(sent(message("old-session-send", "private old-session draft")));
   await sending;
@@ -687,6 +689,7 @@ test("an inactive pending successful POST emits no state change or home refresh"
   const subject = createTalkController({
     observedMessageIds: () => subject.state().messages.map(message => message.id),
     session,
+    actorApId: "me",
     refreshHome: async () => { refreshCalls += 1; },
     onChange: (state) => changes.push(state),
     isActive: () => active,

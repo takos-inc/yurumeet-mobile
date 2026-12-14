@@ -235,9 +235,9 @@ test("unmount and same-session remount ignore old failures without clearing new 
   unmountSecond();
 });
 
-test("a current load failure clears the current home snapshot", async () => {
+test("a transient refresh failure preserves the last good home snapshot and publishes homeError", async () => {
   const currentRequest = deferred<YurumeetMobileHome>();
-  const snapshots: Array<{ session: MobileSession; home?: YurumeetMobileHome }> = [];
+  const snapshots: Array<{ session: MobileSession; home?: YurumeetMobileHome; homeError?: string }> = [];
   const loader = createTalkHomeLoader({ loadHome: () => currentRequest.promise });
   const unmount = loader.mount({ session, home: home("Previously loaded") }, (snapshot) => snapshots.push(snapshot));
   const loading = loader.load(session);
@@ -245,7 +245,30 @@ test("a current load failure clears the current home snapshot", async () => {
   currentRequest.reject(new Error("connection lost"));
 
   await expect(loading).rejects.toThrow("connection lost");
+  expect(snapshots.at(-1)).toEqual({ session, home: home("Previously loaded"), homeError: "connection lost" });
+  unmount();
+});
+
+test("a cold-load failure publishes homeError with undefined home and clears on retry", async () => {
+  const first = deferred<YurumeetMobileHome>();
+  const second = deferred<YurumeetMobileHome>();
+  let attempt = 0;
+  const snapshots: Array<{ session: MobileSession; home?: YurumeetMobileHome; homeError?: string }> = [];
+  const loader = createTalkHomeLoader({ loadHome: () => (++attempt === 1 ? first.promise : second.promise) });
+  const unmount = loader.mount({ session }, (snapshot) => snapshots.push(snapshot));
+
+  const cold = loader.load(session);
+  await microtask();
+  first.reject(new Error("offline"));
+  await expect(cold).rejects.toThrow("offline");
+  expect(snapshots.at(-1)).toEqual({ session, home: undefined, homeError: "offline" });
+
+  const retry = loader.load(session);
   expect(snapshots.at(-1)).toEqual({ session, home: undefined });
+  await microtask();
+  second.resolve(home("Recovered"));
+  await expect(retry).resolves.toEqual(home("Recovered"));
+  expect(snapshots.at(-1)).toEqual({ session, home: home("Recovered") });
   unmount();
 });
 

@@ -25,6 +25,26 @@ const defaultAdapters: ProductMobilePushTauriAdapters = {
 export function createProductMobilePushPluginModule(
   adapters: ProductMobilePushTauriAdapters = defaultAdapters,
 ): TauriMobilePushPluginModule {
+  const retainedCleanups = new Set<() => Promise<void>>();
+  let draining = false;
+
+  async function drainRetainedCleanups(): Promise<void> {
+    if (draining || retainedCleanups.size === 0) return;
+    draining = true;
+    try {
+      for (const cleanup of [...retainedCleanups]) {
+        try {
+          await cleanup();
+          retainedCleanups.delete(cleanup);
+        } catch {
+          // Keep the unlisten handle retained until native cleanup succeeds.
+        }
+      }
+    } finally {
+      draining = false;
+    }
+  }
+
   return {
     async requestPermission() {
       const result = await adapters.invoke<unknown>(
@@ -39,24 +59,39 @@ export function createProductMobilePushPluginModule(
       return readToken(result);
     },
     async unregister() {
-      await adapters.invoke(`${COMMAND_PREFIX}unregister`);
+      // Dispatch provider unregistration immediately so a stalled retained
+      // listener cleanup can never delay or reorder unregister after a newer
+      // sign-in's getToken().
+      const unregisterCall = adapters.invoke(`${COMMAND_PREFIX}unregister`);
+      void drainRetainedCleanups();
+      await unregisterCall;
     },
     async onNotificationReceived(handler) {
+      void drainRetainedCleanups();
       return await addActivatedListener<TauriMobilePushNotification>(
         adapters,
         "notification-received",
         handler,
+        retainedCleanups,
       );
     },
     async onNotificationTapped(handler) {
+      void drainRetainedCleanups();
       return await addActivatedListener<TauriMobilePushNotification>(
         adapters,
         "notification-tapped",
         handler,
+        retainedCleanups,
       );
     },
     async onTokenRefresh(handler) {
-      return await addActivatedListener(adapters, "token-refresh", handler);
+      void drainRetainedCleanups();
+      return await addActivatedListener(
+        adapters,
+        "token-refresh",
+        handler,
+        retainedCleanups,
+      );
     },
   };
 }
@@ -69,31 +104,60 @@ async function addActivatedListener<
   adapters: ProductMobilePushTauriAdapters,
   event: PushEventName,
   handler: (payload: Payload) => void,
+  retainedCleanups: Set<() => Promise<void>>,
 ): Promise<{ readonly unregister: () => Promise<void> }> {
+  let disposed = false;
   const listener = await adapters.addPluginListener<Payload>(
     PLUGIN_NAME,
     event,
-    handler,
+    (payload) => {
+      if (!disposed) handler(payload);
+    },
   );
+  let listenerUnregistered = false;
+  let eventDeactivated = false;
+  let pendingUnregister: Promise<void> | undefined;
+  const unregisterListener = async () => {
+    disposed = true;
+    if (listenerUnregistered) return;
+    if (!pendingUnregister) {
+      pendingUnregister = unregisterListenerWithRetry(listener)
+        .then(() => {
+          listenerUnregistered = true;
+          retainedCleanups.delete(unregisterListener);
+        })
+        .finally(() => {
+          pendingUnregister = undefined;
+        });
+    }
+    await pendingUnregister;
+  };
   try {
     await setEventActive(adapters, event, true);
   } catch (error) {
     try {
-      await unregisterListenerWithRetry(listener);
+      await unregisterListener();
     } catch {
-      // Preserve the activation failure while still attempting native cleanup.
+      // Never discard a push unlisten handle after failed unlisten attempts;
+      // retain it so subsequent push lifecycle calls retry listener removal.
+      retainedCleanups.add(unregisterListener);
     }
     await deactivateEventWithRetry(adapters, event).catch(() => undefined);
     throw error;
   }
 
-  let registered = true;
   return {
     async unregister() {
-      if (!registered) return;
-      await unregisterListenerWithRetry(listener);
-      registered = false;
-      await deactivateEventWithRetry(adapters, event);
+      try {
+        await unregisterListener();
+      } catch (error) {
+        retainedCleanups.add(unregisterListener);
+        throw error;
+      }
+      if (!eventDeactivated) {
+        await deactivateEventWithRetry(adapters, event);
+        eventDeactivated = true;
+      }
     },
   };
 }

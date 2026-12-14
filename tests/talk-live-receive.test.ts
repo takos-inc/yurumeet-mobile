@@ -57,7 +57,7 @@ function subject() {
   let foreground = true;
   const controller = createTalkController({
     observedMessageIds: () => controller.state().messages.map(message => message.id),
-    session, refreshHome: async () => {},
+    session, actorApId: "me", refreshHome: async () => {},
     receive: { isForeground: () => foreground, schedule: timer.schedule },
   });
   controllers.push(controller);
@@ -217,7 +217,7 @@ test("only one receive request can run at once and a failure waits for explicit 
 test("a send ACK survives a receive started earlier and later stale pages until observed", async () => {
   let reads = 0, newest = 2, finish!: (response: Response) => void;
   stub((_url, init) => {
-    if (init?.method === "POST") return Response.json({ message: row(3) });
+    if (init?.method === "POST") return Response.json({ message: { ...row(3), content: "Sent once", sender: { ap_id: "me", preferred_username: "me", name: "Me" } } });
     if (++reads === 2) return new Promise<Response>(resolve => { finish = resolve; });
     return page(1, newest);
   });

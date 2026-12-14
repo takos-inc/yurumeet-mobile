@@ -5,6 +5,7 @@ import type { YurumeetMobileHome } from "./api.ts";
 interface Snapshot {
   session: MobileSession;
   home?: YurumeetMobileHome;
+  homeError?: string;
 }
 
 interface Lifetime extends Snapshot {
@@ -36,6 +37,7 @@ export function createTalkHomeLoader(options: {
     if (live(current)) current.publish?.({
       session: current.session,
       home: current.home,
+      ...(current.homeError ? { homeError: current.homeError } : {}),
     });
   }
 
@@ -75,12 +77,17 @@ export function createTalkHomeLoader(options: {
           // An older response cannot overwrite a newer root or contact list.
           if (revision !== current.revision) continue;
           current.home = home;
+          current.homeError = undefined;
           publish(current);
           return home;
         } catch (cause) {
           if (!owns()) throw cause;
           if (revision !== current.revision) continue;
-          current.home = undefined;
+          // Preserve the last good home on transient refresh failure so an
+          // already-loaded talk view is not wiped; only identity changes clear it.
+          current.homeError = cause instanceof Error && cause.message
+            ? cause.message
+            : "トーク一覧を読み込めませんでした。";
           publish(current);
           throw cause;
         } finally {
@@ -104,8 +111,11 @@ export function createTalkHomeLoader(options: {
     current.session = snapshotSession(session);
     if (changed) {
       current.home = undefined;
+      current.homeError = undefined;
       current.work?.read?.abort();
       current.work = undefined;
+    } else {
+      current.homeError = undefined;
     }
     publish(current);
     current.revision += 1;
