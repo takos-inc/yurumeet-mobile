@@ -249,8 +249,60 @@ test("explicit startup retry reuses Yurumeet's default bridge after native initi
   } finally { controller.stop(); await app.disposeAndroidBack(); }
 });
 
-test("quality delivers adopted Kit source without changing the existing host source input", async () => {
-  const workflow = await Bun.file(new URL("../.github/workflows/ci.yml", import.meta.url)).text();
-  expect(/MOBILE_KIT_SOURCE_REF:\s*([a-f0-9]{40})/.exec(workflow)?.[1]).toBe("5f178a47d0cf97c5e47f88fb2620dbc8b82e87f2");
-  expect(/TAKOSUMI_SOURCE_REF:\s*([a-f0-9]{40})/.exec(workflow)?.[1]).toBe("2045296016a91b6ba2ca5066fdfb622c8d8fd1e3");
+test("quality and native preflight deliver the same adopted Kit and host source pins", async () => {
+  type WorkflowDoc = {
+    env?: Record<string, string>;
+    jobs?: Record<
+      string,
+      { steps?: Array<{ uses?: string; with?: Record<string, unknown> }> }
+    >;
+  };
+  const parseYaml = (source: string) =>
+    (Bun as unknown as { YAML: { parse(text: string): WorkflowDoc } }).YAML.parse(
+      source,
+    );
+  const expectedKitRef = "5f178a47d0cf97c5e47f88fb2620dbc8b82e87f2";
+  const expectedTakosumiRef = "2045296016a91b6ba2ca5066fdfb622c8d8fd1e3";
+  const expectedCoreRef = "6e496f525e382fbfdb6e0752295caf2aca9d6f77";
+  const specs = [
+    { name: "ci.yml", jobId: "quality", checkCore: false },
+    { name: "native-preflight.yml", jobId: "preflight", checkCore: true },
+  ] as const;
+
+  for (const spec of specs) {
+    const source = await Bun.file(
+      new URL("../.github/workflows/" + spec.name, import.meta.url),
+    ).text();
+    const doc = parseYaml(source);
+    const steps = doc.jobs?.[spec.jobId]?.steps ?? [];
+    const findCheckout = (repository: string) =>
+      steps.find(
+        (step) =>
+          step.uses?.startsWith("actions/checkout@") &&
+          step.with?.repository === repository,
+      );
+
+    expect(doc.env?.MOBILE_KIT_SOURCE_REF).toBe(expectedKitRef);
+    expect(findCheckout("tako0614/mobile-kit")?.with).toMatchObject({
+      ref: "${{ env.MOBILE_KIT_SOURCE_REF }}",
+      path: "mobile-kit",
+      "persist-credentials": false,
+    });
+
+    expect(doc.env?.TAKOSUMI_SOURCE_REF).toBe(expectedTakosumiRef);
+    expect(findCheckout("takos-inc/takosumi")?.with).toMatchObject({
+      ref: "${{ env.TAKOSUMI_SOURCE_REF }}",
+      path: "takosumi",
+      "persist-credentials": false,
+    });
+
+    if (spec.checkCore) {
+      expect(doc.env?.YURUCOMMU_CORE_SOURCE_REF).toBe(expectedCoreRef);
+      expect(findCheckout("takos-inc/yurucommu-core")?.with).toMatchObject({
+        ref: "${{ env.YURUCOMMU_CORE_SOURCE_REF }}",
+        path: "yurucommu-core",
+        "persist-credentials": false,
+      });
+    }
+  }
 });
