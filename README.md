@@ -1,227 +1,124 @@
 # Yurumeet Mobile
 
-English: [README.en.md](README.en.md)
+日本語: [README.ja.md](README.ja.md)
 
-Yurumeet Mobile は、Yurucommu family 共通の API につなぐ、トーク中心の Tauri 製モバイルクライアントです。
-`yurume` の client identity を持ち、Yurucommu Mobile とは別のバンドル・リリースサイクルで進みます。
-iOS / Android 専用で、desktop artifact は配布しません。
+Talk-first Tauri mobile client for the shared Yurucommu family API (`iOS` and `Android` only; desktop targets are intentionally disabled).
 
-起動時に保存したアカウントや端末イベントを読み出せない場合は、詳細な例外を画面へ出さず「起動に失敗しました。」と「再試行」を表示します。
-再試行は明示操作で行い、前のlistener解除を確認できるまで新しいlistenerを登録しません。同時の再試行は一つにまとめ、読取失敗を空の保存一覧として確定しません。
+Yurumeet Mobile owns the `yurume` client identity (`com.yurumeet`, scheme `yurume://`) and maintains an independent bundle and release lifecycle from Yurucommu Mobile. Users can connect through the **Takosumi App Install Roundtrip**, a trusted QR payload, or a manually entered HTTPS URL (including servers deployed directly to Cloudflare via the product adapter's direct-deploy URL).
 
-Androidの「戻る」は、表示中の確認ダイアログ、メッセージ編集、検索、会話・受信一覧の
-既存の戻る操作を使います。送信・変更の結果が未確認なら、取り消しや再送をせず、会話ごとの
-下書きと確認待ち状態を残して一覧へ戻れます。ルートのトーク一覧ではlistenerを解除し、
-OS標準の戻る操作へ戻します。接続・解除の失敗は画面に表示し、ログアウト後も明示的に再試行できます。
-解除が成功するまでは標準操作の復帰を保証できません。実機のキー・gesture操作は別に検証します。
+## Architecture & Boundaries
 
-サーバーへの接続は Takosumi からの引き継ぎ、QR、手入力の HTTPS URL に対応し、初回起動画面からは
-製品の Deploy to Cloudflare フローにも進めます。ログインは OIDC PKCE とホストのパスワードセッションの
-両方に対応します。
+- **Shared mobile foundation (`../mobile-kit`)**: Consumed from the sibling standalone [`@takosjp/mobile-kit`](https://github.com/tako0614/mobile-kit) checkout (`file:../mobile-kit`). Owns host discovery (`/.well-known/yurucommu`), OIDC PKCE & token exchange, multi-account Stronghold storage, Takosumi `/install` roundtrip nonce & callback validation, and shared Solid onboarding/shell chrome.
+- **Product shell (`src/`)**: Talk-first DM and group conversations, message requests, contact search (`@user@server`), inline message editing & deletion, lazy media attachments & uploads, viewport-scoped observed read receipts (`read-observed` v1), account-scoped encrypted draft & uncertain-send recovery, notification target resolution, and Android Back handling.
+- **Native layer (`src-tauri/`)**: Mobile-only Tauri v2 configuration (`com.yurumeet`, scheme `yurume`, Android `minSdkVersion: 28`, `freezePrototype: true`), strict WebView CSP/devCsp split, and product-owned `keystore` and `mobile-push` plugins.
+- **Authentication & host requirements**:
+  - Requires host capability `client.yurume.messages.v1` before sign-in.
+  - Supports both host-advertised OIDC PKCE (`openid profile email`, exchanged immediately for a family-host session — no provider `offline_access` or refresh token is requested or stored) and host password sessions.
+  - Setup tickets received from Takosumi are unverified connection hints, never proof of authentication or deployment completion.
+  - Authenticated external-browser shortcuts remain disabled until the host defines a one-time browser-session handoff contract.
 
-トーク一覧の「新しいトーク」から、接続先が提供する名前・ユーザー名検索、または
-`@user@server` の検索で相手を探せます。結果には相手のIDも表示し、選んだ相手を接続先の
-正規contact APIで再確認してから会話を開きます。検索や選択だけではフォロー・送信をせず、
-本文を入力して「送信」を押すと既存のDM処理を使います。相手の設定や拒否はサーバーが判断します。
-検索失敗は明示的に再試行でき、別の検索・検索を閉じる・接続先や本人の変更で古い応答を破棄します。
-日本語などの変換中のEnterでは検索せず、Escapeで変換を取り消しても検索画面を閉じません。確定後のEnterや「検索」で検索でき、通常のEscapeでは入力を残して閉じます。
-別サーバーの検索も現在の接続先に依頼し、nativeの認証情報を相手サーバーへ直接送りません。
+## Getting Started & Local Development
 
-接続先には `client.yurume.messages.v1` capability を要求します。OIDC は PKCE 後に family host の
-session へ交換するため、provider の `offline_access` や refresh token は要求・保存しません。Takosumi から受け取る
-setup ticket は接続先を引き継ぐための未検証参照であり、認証やデプロイ完了の証明として扱いません。また、native
-session を外部ブラウザへ渡す one-time handoff contract ができるまでは、認証済み web route のショートカットを表示せず、
-deep link / push から外部 route を開きません。
-
-トークの成功応答は読み込み時に検証します。応答が壊れている場合は「トークなし」として扱わず、
-エラーからトークを更新できます。送信結果が不明な場合（通信切断・壊れた成功応答・追従しないredirect・HTTP 408/5xx）は本文を残し、
-次の送信を止めます。トークを更新して届いているか確認してください。更新に失敗した間は送信を再開せず、
-成功しても自動で再送しません。更新中や送信中に書いた新しい本文も保持します。サーバーによる重複排除を
-保証する機能ではないため、確認後の再送は利用者が判断します。
-
-DMとグループの画像・動画は、メッセージの「画像を表示」「動画を表示」からアプリ内で開けます。
-JPEG/PNG/GIF/WebP、MP4/WebMに対応し、未対応形式はその旨を表示します。勝手には取得せず、
-接続中サーバーのmediaだけに現在のsessionを送り、redirectは追従しません。同サーバーの応答全体に15秒、
-画像20MiB・動画40MiBのアプリ読込上限を設けます。外部HTTPS添付はnative HTTPを使わず、WebViewの通常の
-画像・動画表示で読み込みます。認証情報・cross-origin cookie・referrerを送らず、接続先のCORSとOSのcodecに従います。
-同じ添付は新着確認後も表示を保持します。読込失敗・表示失敗は明示的に再試行でき、会話から戻る・画面を隠す・account変更で読込と一時URLを破棄します。
-接続先のmedia閲覧権限はサーバーが判断し、未取得の添付を表示済みとしません。実OSのcodecや配布資格は別の確認が必要です。
-
-「写真・動画」から8件まで選ぶと、接続先の正規media upload APIで準備し、本文なしでも送れます。
-準備中・失敗・結果不明の添付がある間は送信しません。失敗した添付は明示retryか「下書きから外す」で回復できます。
-uploadの応答は選択した形式・正規media参照・有効な期限を検証し、期限後の再準備を求めます。
-添付付きメッセージの成功ACKは本文・作者・添付を照合します。送信中に追加した別ファイルと本文は次の下書きに残ります。
-ACK不明時は添付も残し、既存の「トークを更新」で届いた内容を確認するまで再送を止めます。確認後も自動再送しません。
-下書きと準備中のuploadは元の会話に属し、会話から戻っても保持します。account変更・sign-outでは取消して破棄します。
-一覧の更新に失敗しても、下書きのある会話や、このApp内で送信操作した会話は一覧から開き直せます。
-この端末内の経路を保持するもので、サーバーの履歴や送信成功を示すものではありません。
-下書きは既存のsecure storageへ150msの入力待ち後に保存し、同じ保存アカウントで再起動・再読み込みしたとき復元します。
-安全な保存先や保存済みデータを確認できない間は送信を待機し、明示的に確認・保存を再試行できます。
-急な終了前に保存が完了しなかった最後の入力は復元できない場合があります。
-保存から7日を過ぎた下書きは自動復元せず、「期限切れの下書きを確認」で内容だけを確認できます。
-「確認した下書きを復元」で、確認時と同じ保存内容であることを確かめて復元します。確認を閉じても削除・更新しません。
-破損・別scopeのデータは復元せず、確認後に別の保存があれば古い確認内容で上書きしません。期限切れの添付は元のファイルを再選択します。
-保存範囲を確認できる現行形式の下書きで、内容だけが壊れている場合は「破損した下書きの破棄を確認」から明示的に破棄できます。
-確認を開く・閉じるだけでは変更せず、破棄直前に保存内容が同じことを再確認します。別の保存・アカウント退役・読取や削除の失敗時は進めません。
-この保存範囲の本文・添付・未確認の試行は失われ、送信や編集の結果が確定するわけではありません。他のアカウント・API・serverのデータは削除しません。
-範囲や形式を確認できない壊れたheader・未対応versionは破棄できません。同じprocessの保存queue内の確認であり、別processとのatomicなCASは保証しません。
-再起動前の送信中・結果不明は元の本文・添付と新しい下書きを分けて保持し、自動再送しません。
-履歴と元の内容を確認して「次の送信を許可」を明示操作してください。この操作は配達の確定ではありません。
-保存した相手は正規APIで再確認して開き、期限切れ・未完の添付は元のファイルを再選択します。ファイル本体は保存しません。
-保存先はHost・保存アカウント行・本人actor・APIごとに分離します。アカウント切替は保存を保持し、サインアウト・資格失効による削除は元の行だけを消去します。
-削除対象の行と実際の退役通知をsecure storageへ記録してから削除し、失敗時は再起動後も「下書きの削除を再試行」から回復できます。
-一覧から行が見えないことだけを削除理由にせず、残っている別アカウントや同じ本人の新しい行は消しません。
-一覧や削除記録を読めない場合は削除を進めず、「下書き削除の確認を再試行」を表示します。
-退役記録自体を書き込めなかった場合や、この記録機能より前に残った孤立データの自動発見は保証しません。
-この保存はserverのACK・idempotency資格を作りません。実OSの強制終了・Stronghold・端末更新/rollbackの検証は別です。
-下書きから外す操作は保存済みmediaの物理削除ではなく、未送信分の回収はサーバーの既存staged lifetimeに従います。
-
-API の待ち時間は応答本文を含めて 15 秒です。トークから戻ると読み込みを中止し、送信中の処理と下書きは
-同じ会話に保持します。サインアウトや接続資格・API 接続先の変更では、以前の読み込み・送信・キャッシュを
-破棄し、遅れた応答を新しいアカウントへ表示しません。
-
-DM とグループ会話は最新 50 件から開き、「以前のメッセージを読み込む」で過去の履歴を追加できます。
-同時刻のメッセージも ID を含む続きの位置で読み込み、既存の表示・送信確認・下書きを保持します。
-失敗したページは同じ位置から明示的に再試行できます。過去の履歴を取得するだけでは既読更新や送信を行わず、
-送信結果が不明な状態も解除しません。トークを開き直すと最新ページへ更新します。
-追加履歴の有無を返さない旧サーバーでは、不明と表示し、履歴を読み切ったことにはしません。
-
-会話を表示している間は定期的に新着を確認します。「新着を確認」でも更新でき、下書きと読込済み履歴を
-保持します。最新ページを超える受信で未確認の区間ができた場合は、その位置に表示される操作から
-間のメッセージを取得できます。区間を確認してから、画面内に見えているメッセージのIDだけを既読にします。読込中や、
-取得しただけで画面外のメッセージは既読にしません。画面を隠す・会話から戻る・
-接続先を変えると新着取得を中止し、遅れた応答を反映しません。取得に失敗した場合は自動取得を止め、
-明示的な確認、画面への復帰、接続回復で再確認します。自動取得で送信結果不明の状態を解除したり、再送したりしません。
-
-会話を開くには、family Coreの0037 schemaと`read-observed/init`・`read-observed` v1が必要です。
-初期化を確認してからページを取得し、表示ID限定のACKを最大50件・32KiBごとに送ります。
-ACK本文を検証できない場合は処理を止め、旧時刻ベースの`/read`へ自動で戻りません。
-別の旧clientが明示的に行う「会話全体を既読」操作は、そのclientの既存の意味のままです。
-これはsource上の必要契約であり、既存サービスへのschema適用・公開を示しません。
-
-## 始め方
+Requires Bun and an adjacent standalone `mobile-kit` checkout at `../mobile-kit`.
 
 ```sh
-bun run bootstrap
-bun run mobile:check
+bun run bootstrap      # bun install --frozen-lockfile
+bun run check          # portable gate: fmt:check, typecheck, test, build
+bun run mobile:check   # Tauri mobile doctor + portable gate
 ```
 
-`bootstrap` は `bun install --frozen-lockfile` でこのアプリの locked 依存をインストールします。
-desktop 向けの `bun run tauri:dev` / `bun run tauri:build` は exit 64 で停止します。native 実行・build は
-`tauri:android:*` または `tauri:ios:*` を使います。
+The desktop `tauri:dev` and `tauri:build` commands intentionally exit with status `64`. Use `tauri:android:*` or `tauri:ios:*` for native builds and development.
 
-### Androidをコマンドから起動する
+### Run Android from the Command Line
 
-Android SDK/NDK、RustのAndroid target、生成済みAndroid projectと、接続済み実機または
-起動済みemulatorを用意した環境では、Android Studioを開かずに起動できます。
-`<device-name>`にはTauriが検出する端末名を指定します。省略するとCLIで起動先を選びます。
+With Android SDK/NDK, Rust Android targets, a generated Android project (`bun run tauri:android:init`), and a connected device or emulator, launch directly without opening Android Studio:
 
 ```sh
 bun run tauri:android:dev "<device-name>"
 ```
 
-実機から開発サーバーへLAN経由で接続する場合は、到達可能な開発ホストのIPを明示します。
-`--host`は端末名に続けて指定でき、共通Vite設定へ`TAURI_DEV_HOST`として渡されます。
+For a physical device reaching the dev server over LAN, pass the reachable development host IP via `--host` (forwarded to Vite as `TAURI_DEV_HOST`):
 
 ```sh
 bun run tauri:android:dev "<device-name>" --host "<dev-host-ip>"
 ```
 
-Android Studioで操作したい場合だけ、`--open`を追加してください。
+Pass `--open` only when you want to use Android Studio:
 
 ```sh
 bun run tauri:android:dev --open --host "<dev-host-ip>"
 ```
 
-## リリースチェック
+## Portable & Release Quality Gates
 
-- `bun run mobile:native-release-check` — native/store 完成の定義。生成プロジェクト・keystore・push 配線・
-  native toolchain を確認します
-- `bun run mobile:release-evidence-check` — operator 私有の署名・ストア・実機・OIDC・push の証跡を確認します
+| Command | Purpose |
+| --- | --- |
+| `bun run check` | Portable gate (`fmt:check`, `typecheck`, `test`, `build`) |
+| `bun run mobile:doctor` | Static validation of Tauri config, mobile-only capabilities, plugins, and local toolchain |
+| `bun run mobile:check` | Runs `mobile:doctor` followed by `check` |
+| `bun run mobile:native-release-check` | Strict native/store readiness gate (generated projects, keystore, APNs/FCM wiring, native toolchains) |
+| `bun run mobile:release-evidence-check` | Verifies operator-private signing, store, device, OIDC, and push evidence |
+| `bun run release:repo-check` | Fails only repository-actionable release blockers |
 
-[`release/mobile-release-evidence.example.json`](release/mobile-release-evidence.example.json) は全項目が
-`not-run` の入力例です。実測した private evidence から `release/mobile-release-evidence.json` を作るまで release gate は
-安全側に停止のままです。artifact と evidence を独立 verifier が検証した後、exact evidence SHA-256、
-`tauri.conf.json` 由来の product identity / version、private `verifierRef` を持つ
-`release/mobile-release-attestation.json` を生成します。実 evidence / attestation は両方とも gitignore 対象で、
-repo 内のテンプレートを verified evidence として扱いません。
+[`release/mobile-release-evidence.example.json`](release/mobile-release-evidence.example.json) is a tracked all-`not-run` template. The release gate fails closed until an operator supplies measured private evidence (`release/mobile-release-evidence.json`) and independent verifier attestation (`release/mobile-release-attestation.json`), both gitignored.
 
-## リンク（Takosumi から開く・画面へのリンク）
+## Takosumi Handoff & Deep-Link Format
 
-Takosumi は、このアプリを専用アプリとして開くとき、信頼できる専用アプリの一覧（`com.yurumeet`、scheme `yurume`、
-カタログの product `yurumeet`）にある雛形に画面のURLのoriginを URL encode して入れ、次のどちらかを送ります。
+### Takosumi App Install Roundtrip
+
+Tapping **Start with Takosumi** (**Takosumiで始める**) — or supplying a custom `https://<origin>` under **Use another Takosumi** (**別の Takosumi を使う**) — generates a single-use 192-bit `handoff_nonce` (30-minute TTL) and opens the HTTPS install URL through the OS URL handler (`openSystemUrl`, never an in-app browser sheet) so iOS Universal Links and Android App Links route to the Takosumi app when installed or fall back to the system browser otherwise:
+
+```text
+https://app.takosumi.com/install
+  ?git=https%3A%2F%2Fgithub.com%2Ftakos-inc%2Fyurumeet.git
+  &path=deploy%2Ftakoform-edge-v1
+  &product=yurumeet
+  &return_uri=yurume%3A%2F%2Fconnect
+  &handoff_nonce=<nonce>
+```
+
+After deploying or selecting an existing Yurumeet server, Takosumi returns via:
+
+```text
+yurume://connect?host_url=<encoded-https-origin>&product=yurumeet&handoff_nonce=<nonce>
+```
+
+Note that Takosumi echoes back the catalog product key `yurumeet` while the app's own client key and custom URL scheme are `yurume` (`acceptedConnectProducts: ["yurume", "yurucommu", "yurumeet"]`). The client verifies scheme (`yurume`), action (`connect`), parameter uniqueness, accepted product key, HTTPS origin, and constant-time one-time `handoff_nonce` match, then discovers `/.well-known/yurucommu` and enforces `client.yurume.messages.v1`. Sign-in is never automatic. Transient post-deploy discovery errors retain the host and pending nonce for explicit retry.
+
+### Connect & Screen Deep Links
+
+When Takosumi opens this app as a screen's native client (`com.yurumeet`, scheme `yurume`, catalog product `yurumeet`), it sends:
 
 - `yurume://connect?host_url=<origin>`
 - `yurume://connect?host_url=<origin>&product=yurumeet`
 
-アプリはどちらも受け付けます（自動ではサインインしません）。
+Behavior:
+- Signed out: discovers the server and stops before sign-in.
+- Signed in to another server: keeps the active session usable and shows the target as another host so the user explicitly chooses to switch or sign in to add it.
+- Signed in to the same server: opens the app without prompting or re-discovering.
 
-- サインインしていなければ、そのサーバーを見つけてサインインの手前まで進みます。
-- 別のサーバーにサインイン中なら、今のセッションはそのまま使えるようにしたまま、そのサーバーを「別の接続先」として
-  出し、保存したアカウントへの切り替えか、サインインして追加するかを利用者が選びます。黙って切り替えません。
-- 同じサーバーにサインイン中なら、何も尋ねずにアプリを開くだけです。
+Screen links (`yurume://open?path=/…`, optionally with `host_url=`, or `yurume://open?url=https://<server>/…`) accept only absolute same-origin paths (`<= 2,048` characters, no whitespace/control bytes, no cross-origin escapes such as `//host` or `/\host`, ASCII-only parameter names, and best-effort refusal of credential-named parameters including `code`):
 
-画面へのリンク `yurume://open?path=/…`（`host_url=` 付きも可）と `yurume://open?url=https://<サーバー>/…` は、
-接続中のサーバーと同じoriginの絶対pathだけを受け付けます。http(s) 以外のURL、別のoriginへ解決されるもの
-（`//host`、`/\host`）、空白・制御文字、2,048文字を超えるものは、開く前に拒否します。認証情報らしい名前
-（`code`・`token`・`access_token`・`session`、`…_token` など）の query・fragment・path 引数を持つものも
-拒否しますが、これは名前の一覧と語尾による best effort の検査で、ほかの名前に入った認証情報は通ります。
-`/join?code=…` のように `code` を使うリンクも開きません（mobile-kit の `allowRouteCodeParameter` は使っていません）。
-query・fragment・path 引数の名前は英数字などのASCIIに限ります。全角の英字はASCIIにそろえてから判定し、それ以外の
-ASCIIでない名前（`?名前=…` など）を持つリンクは開きません。似た文字で認証情報の名前を作れないようにするためです。
-値やアンカーにASCIIでない文字があるのは構いません。
+- `/` (including `/?tab=talk`): opens the talk screen.
+- Any other screen: stays on the talk screen with an in-app notice and never opens an unauthenticated external browser.
 
-- `/`（web の `/?tab=talk` を含む。Takosumi の画面のURLはこれ）は、トークの画面で開きます。
-- それ以外の画面はアプリに無いため、トークの画面のままで「リンク先の画面はアプリにありません」と知らせます。
-  上のとおり、外部ブラウザでは開きません。
-- 別の保存済みサーバーへのリンクは、そのサーバーを出して利用者の切り替えを待ち、切り替えた後に開きます。
-  サインインしていなければ、サインインの後に開きます。
-- 通知タップは、ログイン中の本人で `/api/dm/notification-target` を確認し、対象のDMまたはグループを
-  専用App内で開きます。通知のevent IDやmessage object IDから相手を推測しません。
-  本人のhome読取と前面表示を待ち、接続変更・画面破棄・次の有効なタップでは古い解決処理を中止します。
-  homeを待つ間に形式不正の通知をタップしても、同じsessionの有効な保留通知を消しません。
-  別sessionの保留通知は引き継ぎません。
-  受信しただけでは会話を開いたり既読にしたりしません。
-- 通知先の確認中にアプリを背面へ移すと確認を中止し、元の会話と下書きを保持します。
-  遅れた応答では会話を開かず、前面に戻って「通知先を再確認」を押すと確認を再開します。
-- サーバー未対応・削除・失効などで通知先を確認できないときはエラーと明示的な再確認を表示し、
-  一覧と下書きを保持します。対応するserver APIが必要であり、実OSの通知配信・起動の検証とは別です。
+Notification taps resolve `/api/dm/notification-target` as the signed-in account (never guessing peers from event or object IDs), wait for the authenticated home and foreground view, cancel when backgrounded with explicit retry on return, and never leak credentials across sessions. Universal Links / App Links on a publisher domain are not yet set up until store IDs exist.
 
-ストアのIDが決まるまで、Takosumi 側の画面の Interface には `clients` を書きません。universal link・App Links
-（配布者のドメイン）も未設定です。
+## In-App Contracts & Recovery Guarantees
 
-## 通知
+- **Startup & retry**: Startup read failures display a generic error with explicit deduplicated **Retry** without raw exceptions or treating read failure as an empty saved-account list. Replacement launch listeners wait for confirmed cleanup of the prior listener.
+- **Request budgets & cancellation**: API requests enforce a 15-second budget through response-body consumption (with 20 MiB image and 40 MiB video buffering caps on authenticated host media reads, refusing redirects). Leaving a conversation, backgrounding, or switching accounts/endpoints cancels stale work and fences late replies.
+- **Conversations, history, & observed read receipts**:
+  - Conversations open with the latest 50 messages, prepend older history via timestamp+ID cursors, and fill burst gaps explicitly.
+  - Requires family Core schema `0037` and `read-observed/init` + `read-observed` v1; submits only viewport-visible message IDs (max 50 / 32 KiB per batch) and never falls back to whole-conversation timestamp `/read`.
+- **Drafts, edits, attachments, & uncertain sends**:
+  - Supports up to 8 photo/video attachments per message (attachment-only sends allowed), inline DM and group message editing/deletion (conditional revision + single-message readback), and incoming message request triage (`/api/dm/requests/reject-pending`, fail closed on older hosts).
+  - Persists compose and edit drafts in account-scoped secure storage (150 ms debounce, partitioned by host, saved row, verified actor, and API root) with pre-send checkpointing so unknown outcomes never auto-resend and require explicit readback confirmation.
+  - Snapshots older than 7 days require explicit read-only review before restore; current-format, same-scope corrupt snapshots expose explicit reviewed discard without touching other scopes. Account removal retires only that row with durable cleanup retry.
+- **Android Back**: Dispatches to active dialogs, editors, search, conversations, or request lists without cancelling uncertain sends or losing drafts; removes its listener at the root talk list to restore default OS Back, with explicit retry on listener failure.
 
-DMの本人メッセージには「編集」「削除…」を表示します。現在の1件を本人権限で読み直し、
-その状態に対する変更だけを条件付きで保存します。編集欄は新規送信の本文とは別で、保存待ち中の追加入力も残ります。
-日本語などの変換をEscapeで取り消しても編集は閉じません。通常のEscapeや「編集を閉じる」で取り消せ、Enterは改行、「変更を保存」で保存します。
-削除は確認dialogから実行し、応答不明や競合時は再送せず「現在の1件を確認」で状態を照合します。
-最新50件に無い古いメッセージも1件読取で確認し、未対応hostの404を削除成功と扱いません。
-別の会話へ戻っても、その会話の下書きと処理結果を保ち、接続・本人の切替では古い処理を破棄します。
-メッセージ編集も同じ正規保存アカウント・Host/API・本人・会話の安全な保存先へ保持し、新規送信用の本文とは分けます。
-再起動後は「保存したメッセージ編集」の「現在の1件を確認して編集を再開」から、現在の本人・本文・revisionを読み直します。
-結果が不明な元の試行と新しい追加入力を分けて残し、自動PATCH/DELETEはしません。元の本文が現在値と一致した場合は既存の照合で回復し、不要な追加確認は求めません。
-送信前の復旧情報の保存が失敗したらPATCHせず、既存の下書き保存の再試行で回復できます。確認済みACK後の保存失敗は、ACK不明へ戻さず保存先のエラーとして表示します。
-編集だけの記録も既存の7日期限・明示復元・アカウント退役/削除retryの対象です。以前のcompose-only記録は引き続き読めますが、新しい編集記録を旧Appで読めるとは扱いません。
-保存完了前の最後の入力、複数processの保存競合、実Stronghold/OS終了復帰や端末更新は別の未検証範囲です。
-DM操作にはhostのowned-DM読取APIが必要です。グループの本人メッセージにも「編集」を表示し、
-community専用の1件読取・group revisionで保存します。現在の閲覧権限と本人の投稿だけが対象です。
-未対応hostや権限失効は編集欄から再確認でき、汎用404で本文を消しません。他人のメッセージ操作は提供しません。
-グループの本人メッセージも「削除…」から、現在の本文を確認して削除できます。1件GETで条件付き削除への
-対応を確認できない旧hostにはDELETEを送りません。確認取消しでは変更せず、競合は現在本文を再確認してから
-再度確認します。応答喪失時は自動再送せず、対応する1件読取の不存在だけで完了を照合します。
-メッセージの変更・確認中や確認dialogの表示中は、背後のメッセージを既読にしません。
-DMではこのサーバーの保存状態を変更し、外部宛先へは既存の配送予約を使います。グループ編集は現在の
-community保存状態を変更し、既存の再取得で反映します。新たな外部配送契約は追加しません。相手側の最終反映や
-受信側の採用状況を、このAppのsource/local実装だけで閉じたとは扱いません。
+> Note: Source and portable tests verify client logic and HTTP fixtures; real-device OS behavior, Stronghold/Keystore lifecycle, OIDC IdP integration, APNs/FCM push delivery, and store signing/distribution require separate native qualification.
 
-トーク一覧の「メッセージリクエスト」から、本人宛てのリクエストを確認できます。
-相手の現在のトークを開くだけでは承認されず、返信を送った時点で承認されます。
-既読は通常の会話と同じ表示済みIDに限定します。「受信トークを拒否」は確認後に、相手との
-現在のトークの受信メッセージを削除します。ブロックはせず、同じ相手の古い別履歴は残り得ます。
-拒否後はサーバーの一覧を再取得し、応答不明の場合は再実行せず、明示的な一覧更新を求めます。
-拒否には `/api/dm/requests/reject-pending` 対応hostが必要です。古いhostの従来の削除APIへは戻りません。
-接続切替や画面移動で古い応答を採用せず、別の会話の下書きと未確認の送信結果は保ちます。
+## Push Notification Gateway
 
-ビルド時に `VITE_YURUMEET_NOTIFICATION_PUSHER_GATEWAY_URL` には公開の pusher gateway URL だけを設定します。
-APNs/FCM credential は gateway 側が所有し、アプリには同梱しません。
+Set `VITE_YURUMEET_NOTIFICATION_PUSHER_GATEWAY_URL` at build time only to the public notification pusher gateway URL when a host does not advertise one dynamically. APNs/FCM credentials remain exclusively gateway-owned and are never bundled into the app.

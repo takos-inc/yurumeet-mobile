@@ -5,6 +5,7 @@ import {
   createFirstRunActions,
   createHostCenterHref,
   parseMobileConnectInput,
+  parseTakosumiConnectCallback,
   takosumiAppHandoffFromSearch,
 } from "@takosjp/mobile-kit";
 import { productAdapter } from "../src/product.ts";
@@ -80,6 +81,34 @@ test("Yurumeet accepts the Host Center return deep link it asked for", () => {
   expect(payload.setupTicket).toBe("ticket-1");
   expect(payload.handoffNonce).toBe("nonce_0123456789ABCDEF");
   expect(productAdapter.acceptedConnectProducts).toContain(payload.product!);
+
+  const verified = parseTakosumiConnectCallback({
+    callbackUrl: returnHref!,
+    adapter: productAdapter,
+    expectedNonce: "nonce_0123456789ABCDEF",
+    requireVerifiedNonce: true,
+  });
+  expect(verified.roundtripVerified).toBe(true);
+  expect(verified.payload.hostUrl).toBe("https://meet.example");
+  expect(verified.payload.product).toBe("yurumeet");
+
+  for (const spoofed of [
+    "yurucommu://connect?host_url=https%3A%2F%2Fmeet.example&product=yurumeet&handoff_nonce=nonce_0123456789ABCDEF",
+    "yurume://connect?host_url=https%3A%2F%2Fmeet.example&product=takos&handoff_nonce=nonce_0123456789ABCDEF",
+    "yurume://connect?host_url=https%3A%2F%2Fmeet.example&host_url=https%3A%2F%2Fevil.example&handoff_nonce=nonce_0123456789ABCDEF",
+    "yurume://connect?host_url=http%3A%2F%2F127.0.0.1%3A8787&product=yurumeet&handoff_nonce=nonce_0123456789ABCDEF",
+  ]) {
+    expect(
+      () =>
+        parseTakosumiConnectCallback({
+          callbackUrl: spoofed,
+          adapter: productAdapter,
+          expectedNonce: "nonce_0123456789ABCDEF",
+          requireVerifiedNonce: true,
+        }),
+      spoofed,
+    ).toThrow();
+  }
 });
 
 test("Yurumeet depends only on the standalone shared mobile foundation", async () => {

@@ -251,6 +251,6 @@ test("explicit startup retry reuses Yurumeet's default bridge after native initi
 
 test("quality delivers adopted Kit source without changing the existing host source input", async () => {
   const workflow = await Bun.file(new URL("../.github/workflows/ci.yml", import.meta.url)).text();
-  expect(/MOBILE_KIT_SOURCE_REF:\s*([a-f0-9]{40})/.exec(workflow)?.[1]).toBe("625351e027a328ef118507831efee2cd0c9b63cf");
+  expect(/MOBILE_KIT_SOURCE_REF:\s*([a-f0-9]{40})/.exec(workflow)?.[1]).toBe("5f178a47d0cf97c5e47f88fb2620dbc8b82e87f2");
   expect(/TAKOSUMI_SOURCE_REF:\s*([a-f0-9]{40})/.exec(workflow)?.[1]).toBe("2045296016a91b6ba2ca5066fdfb622c8d8fd1e3");
 });

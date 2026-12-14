@@ -338,3 +338,78 @@ test("consumer startup retries launch input after restoring this product's sessi
     expect((await loadMobileSession({adapter:productAdapter,nativeBridge:bridge}))?.accessToken).toBe("synthetic-saved-session");
   } finally {client.stop();}
 });
+
+test("Takosumi install roundtrip opens system URL, verifies one-time nonce, rejects replays and foreign schemes, and preserves nonce across retry", async () => {
+  const systemOpened: string[] = [];
+  const baseBridge = memoryBridge();
+  const bridge: NativeBridge = {
+    ...baseBridge,
+    async openSystemUrl(url) {
+      systemOpened.push(url);
+    },
+  };
+  let online = false;
+  const { fetch } = familyHosts();
+  const controller = createMobileClientController({
+    adapter: productAdapter,
+    nativeBridge: bridge,
+    fetch: (input, init) =>
+      online
+        ? fetch(input, init)
+        : Promise.resolve(new Response(null, { status: 503 })),
+  });
+
+  await controller.openHostCenter();
+  expect(systemOpened).toHaveLength(1);
+  const installUrl = new URL(systemOpened[0]!);
+  expect(installUrl.origin + installUrl.pathname).toBe(
+    "https://app.takosumi.com/install",
+  );
+  expect(installUrl.searchParams.get("git")).toBe(
+    "https://github.com/takos-inc/yurumeet.git",
+  );
+  expect(installUrl.searchParams.get("path")).toBe("deploy/takoform-edge-v1");
+  expect(installUrl.searchParams.get("product")).toBe("yurumeet");
+  expect(installUrl.searchParams.get("return_uri")).toBe("yurume://connect");
+  const nonce = installUrl.searchParams.get("handoff_nonce")!;
+  expect(nonce).toMatch(/^[A-Za-z0-9._-]{16,128}$/);
+
+  // Foreign scheme is refused without consuming the pending roundtrip nonce.
+  await controller.handleLaunchPayload(
+    `yurucommu://connect?host_url=${encodeURIComponent(A)}&product=yurumeet&handoff_nonce=${nonce}`,
+  );
+  expect(controller.getState().discovery).toBeUndefined();
+  expect(controller.getState().roundtripVerified).toBe(false);
+
+  // Transient 503 right after deploy keeps retry host and nonce intact.
+  await controller.handleLaunchPayload(
+    `yurume://connect?host_url=${encodeURIComponent(A)}&product=yurumeet&handoff_nonce=${nonce}`,
+  );
+  expect(controller.getState().connectionRetryHost).toBe(A);
+  expect(controller.getState().connectInput).toBe(A);
+  expect(controller.getState().roundtripVerified).toBe(false);
+
+  online = true;
+  await controller.connectKnownHost(controller.getState().connectionRetryHost!);
+  expect(controller.getState().discovery?.hostUrl).toBe(A);
+  expect(controller.getState().roundtripVerified).toBe(true);
+  expect(controller.getState().session).toBeUndefined();
+
+  // Replaying the same nonce a second time does not verify.
+  await controller.handleLaunchPayload(
+    `yurume://connect?host_url=${encodeURIComponent(A)}&product=yurumeet&handoff_nonce=${nonce}`,
+  );
+  expect(controller.getState().roundtripVerified).toBe(false);
+
+  // Self-hosted HTTPS Takosumi origin override works; http:// is rejected.
+  await controller.openHostCenter({
+    hostCenterOrigin: "https://takosumi.selfhost.example",
+  });
+  expect(new URL(systemOpened[1]!).origin + new URL(systemOpened[1]!).pathname).toBe(
+    "https://takosumi.selfhost.example/install",
+  );
+  await expect(
+    controller.openHostCenter({ hostCenterOrigin: "http://insecure.example" }),
+  ).rejects.toThrow("must use https");
+  controller.stop();
+});
