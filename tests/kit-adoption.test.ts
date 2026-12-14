@@ -261,12 +261,13 @@ test("quality and native preflight deliver the same adopted Kit and host source 
     (Bun as unknown as { YAML: { parse(text: string): WorkflowDoc } }).YAML.parse(
       source,
     );
-  const expectedKitRef = "5f178a47d0cf97c5e47f88fb2620dbc8b82e87f2";
-  const expectedTakosumiRef = "2045296016a91b6ba2ca5066fdfb622c8d8fd1e3";
+  const expectedKitRef = "310285d47cb1fe8cacb4e4be49e26281250fb9e8";
+  const expectedTakosumiRef = "f169630707b85e21a1b543ce2403adb8ee4b7115";
   const expectedCoreRef = "6e496f525e382fbfdb6e0752295caf2aca9d6f77";
   const specs = [
-    { name: "ci.yml", jobId: "quality", checkCore: false },
-    { name: "native-preflight.yml", jobId: "preflight", checkCore: true },
+    { name: "ci.yml", jobId: "quality", checkCore: false, allowInputDefault: false },
+    { name: "native-preflight.yml", jobId: "preflight", checkCore: true, allowInputDefault: false },
+    { name: "mobile-native-preflight.yml", jobId: "repository-contract", checkCore: true, allowInputDefault: true },
   ] as const;
 
   for (const spec of specs) {
@@ -282,7 +283,13 @@ test("quality and native preflight deliver the same adopted Kit and host source 
           step.with?.repository === repository,
       );
 
-    expect(doc.env?.MOBILE_KIT_SOURCE_REF).toBe(expectedKitRef);
+    if (spec.allowInputDefault) {
+      expect(doc.env?.MOBILE_KIT_SOURCE_REF).toBe(
+        `\${{ inputs.mobile_kit_source_ref || '${expectedKitRef}' }}`,
+      );
+    } else {
+      expect(doc.env?.MOBILE_KIT_SOURCE_REF).toBe(expectedKitRef);
+    }
     expect(findCheckout("tako0614/mobile-kit")?.with).toMatchObject({
       ref: "${{ env.MOBILE_KIT_SOURCE_REF }}",
       path: "mobile-kit",

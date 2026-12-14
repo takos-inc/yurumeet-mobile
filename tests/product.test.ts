@@ -1,3 +1,5 @@
+import { existsSync, readdirSync, readFileSync } from "node:fs";
+import path from "node:path";
 import { expect, test } from "bun:test";
 import {
   createTakosumiAppConnectHref,
@@ -141,6 +143,7 @@ test("Yurumeet native identity, CSP, and secure-keystore floor are product-owned
       active: boolean;
       targets?: unknown;
       android: { minSdkVersion: number };
+      iOS: { minimumSystemVersion: string };
     };
     plugins: {
       "deep-link": {
@@ -152,12 +155,16 @@ test("Yurumeet native identity, CSP, and secure-keystore floor are product-owned
   expect(config.identifier).toBe("com.yurumeet");
   expect(config.app.security.csp).toContain("default-src 'self'");
   expect(config.app.security.csp).toContain("object-src 'none'");
+  expect(config.app.security.csp).toContain("img-src 'self' asset: http://asset.localhost");
+  expect(config.app.security.csp).not.toContain("http://localhost:*");
+  expect(config.app.security.csp).not.toContain("http://127.0.0.1:*");
   expect(config.app.security.csp).not.toContain(" ws:");
   expect(config.app.security.devCsp).toContain(" ws:");
   expect(config.app.security.freezePrototype).toBeTrue();
   expect(config.bundle.active).toBeFalse();
   expect(config.bundle.targets).toBeUndefined();
   expect(config.bundle.android.minSdkVersion).toBe(28);
+  expect(config.bundle.iOS.minimumSystemVersion).toBe("15.4");
   expect(config.plugins["deep-link"].desktop).toBeUndefined();
   const pushGradle = await Bun.file(
     new URL(
@@ -165,7 +172,8 @@ test("Yurumeet native identity, CSP, and secure-keystore floor are product-owned
       import.meta.url,
     ),
   ).text();
-  expect(pushGradle).toContain("androidx.appcompat:appcompat");
+  expect(pushGradle).toContain("androidx.appcompat:appcompat:1.7.1");
+  expect(pushGradle).toContain("com.google.firebase:firebase-bom:34.19.0");
 });
 
 test("the release evidence template cannot be mistaken for completed evidence", async () => {
@@ -245,4 +253,156 @@ test("desktop launch and packaging fail closed", async () => {
     new URL("../src-tauri/capabilities/mobile.json", import.meta.url),
   ).json()) as { permissions: Array<string | { identifier: string }> };
   expect(mobileCapability.permissions).toContain("core:default");
+});
+
+test("iOS MobilePushPlugin uses public APNs resolution and presents remote foreground pushes directly", async () => {
+  const swift = await Bun.file(
+    new URL(
+      "../src-tauri/plugins/mobile-push/ios/Sources/MobilePushPlugin.swift",
+      import.meta.url,
+    ),
+  ).text();
+  expect(swift).not.toContain("import Security");
+  expect(swift).not.toContain("SecTaskCreateFromSelf");
+  expect(swift).not.toContain("SecTaskCopyValueForEntitlement");
+  expect(swift).not.toMatch(/#\s*if\s+DEBUG\b/);
+  expect(swift).toContain('forResource: "embedded", withExtension: "mobileprovision"');
+  expect(swift).toContain('forInfoDictionaryKey: "TakosApnsEnvironment"');
+  expect(swift).toContain("UNPushNotificationTrigger.self");
+  const willPresentMatch = swift.match(
+    /func userNotificationCenter\([\s\S]*?willPresent notification:[\s\S]*?\n    \}/,
+  );
+  expect(willPresentMatch).not.toBeNull();
+  expect(willPresentMatch![0]).toMatch(
+    /UNPushNotificationTrigger\.self[\s\S]*?completionHandler\(\[\.banner, \.list, \.sound, \.badge\]\)[\s\S]*?return/,
+  );
+});
+
+test("Android MobilePushPlugin guards Firebase absence and tracks activation per plugin instance", async () => {
+  const runtime = await Bun.file(
+    new URL(
+      "../src-tauri/plugins/mobile-push/android/src/main/java/MobilePushRuntime.kt",
+      import.meta.url,
+    ),
+  ).text();
+  const plugin = await Bun.file(
+    new URL(
+      "../src-tauri/plugins/mobile-push/android/src/main/java/MobilePushPlugin.kt",
+      import.meta.url,
+    ),
+  ).text();
+  expect(runtime).toContain("activatedEventsByPlugin");
+  expect(runtime).toContain("event in activatedEvents");
+  expect(runtime).not.toContain("activeListeners");
+  expect(plugin).toContain("FirebaseApp.getApps(activity).isEmpty()");
+  expect(plugin).toContain("catch (_: IllegalStateException)");
+  expect(plugin).toContain("MobilePushRuntime.deactivate(event, this)");
+});
+
+test("all checked-in iOS icons are opaque RGB PNGs and Android icon values do not clobber generated resources", () => {
+  const iosDir = new URL("../src-tauri/icons/ios", import.meta.url).pathname;
+  const pngs = readdirSync(iosDir).filter((name) => name.endsWith(".png"));
+  expect(pngs.length).toBeGreaterThanOrEqual(18);
+  const hasPngChunk = (buf: Buffer, chunkType: string): boolean => {
+    let offset = 8;
+    while (offset + 12 <= buf.length) {
+      const len = buf.readUInt32BE(offset);
+      const type = buf.subarray(offset + 4, offset + 8).toString("ascii");
+      if (type === chunkType) return true;
+      offset += 12 + len;
+    }
+    return false;
+  };
+  for (const name of pngs) {
+    const bytes = readFileSync(path.join(iosDir, name));
+    expect(bytes[25], `${name} must be PNG colorType=2 (RGB)`).toBe(2);
+    expect(hasPngChunk(bytes, "tRNS"), `${name} must not have tRNS chunk`).toBe(false);
+  }
+  const androidValuesDir = new URL(
+    "../src-tauri/icons/android/values",
+    import.meta.url,
+  ).pathname;
+  expect(readdirSync(androidValuesDir).sort()).toEqual([
+    "ic_launcher_background.xml",
+  ]);
+});
+
+test("native bridge uses createTauriSafeFetch and wires biometric checkStatus", async () => {
+  const nativeSource = await Bun.file(
+    new URL("../src/native.ts", import.meta.url),
+  ).text();
+  expect(nativeSource).toContain("createTauriSafeFetch(tauriFetch)");
+  expect(nativeSource).toContain("checkStatus");
+  expect(nativeSource).toContain("biometric: { authenticate, checkStatus }");
+});
+
+test("accent and unread badge meet WCAG AA contrast with white text", async () => {
+  function contrastWithWhite(hex: string): number {
+    const match = /^#([0-9a-f]{6})$/iu.exec(hex);
+    if (!match) throw new Error(`Expected 6-digit hex color: ${hex}`);
+    const rgb = [0, 2, 4].map((offset) => {
+      const channel = parseInt(match[1]!.slice(offset, offset + 2), 16) / 255;
+      return channel <= 0.03928
+        ? channel / 12.92
+        : ((channel + 0.055) / 1.055) ** 2.4;
+    });
+    const lum = 0.2126 * rgb[0]! + 0.7152 * rgb[1]! + 0.0722 * rgb[2]!;
+    return (1 + 0.05) / (lum + 0.05);
+  }
+  expect(productAdapter.accentColor).toBe("#c92329");
+  expect(contrastWithWhite(productAdapter.accentColor)).toBeGreaterThanOrEqual(4.5);
+  const css = await Bun.file(new URL("../src/styles.css", import.meta.url)).text();
+  const badgeBlock = css.match(/\.talk-meta\s+b\s*\{[^}]*\}/u)?.[0] ?? "";
+  const badgeBg = badgeBlock.match(/background:\s*(#[0-9a-f]{6})\s*;/iu)?.[1];
+  expect(badgeBg).toBe("#c92329");
+  expect(contrastWithWhite(badgeBg!)).toBeGreaterThanOrEqual(4.5);
+});
+
+test("Takosumi cross-repo app-handoff contract roundtrips handoff_nonce when sibling checkout is present", async () => {
+  const contractPath = new URL(
+    "../../takosumi/contract/app-handoff.ts",
+    import.meta.url,
+  ).pathname;
+  if (!existsSync(contractPath)) return;
+  const takosumiContract = (await import(contractPath)) as {
+    takosumiAppHandoffFromSearch: (search: string) => {
+      product: string;
+      returnUri: string;
+      handoffNonce?: string;
+    } | undefined;
+    createTakosumiAppConnectHref: (input: {
+      handoff: { product: string; returnUri: string; handoffNonce?: string };
+      hostUrl: string;
+      setupTicket?: string;
+    }) => string | undefined;
+  };
+  const nonce = "nonce_crossrepo_0123456789";
+  const launchUrl = new URL(
+    createHostCenterHref({
+      adapter: productAdapter,
+      returnUri: "yurume://connect",
+      handoffNonce: nonce,
+    }),
+  );
+  const parsed = takosumiContract.takosumiAppHandoffFromSearch(launchUrl.search);
+  expect(parsed).toEqual({
+    product: "yurumeet",
+    returnUri: "yurume://connect",
+    handoffNonce: nonce,
+  });
+  const callbackUrl = takosumiContract.createTakosumiAppConnectHref({
+    handoff: parsed!,
+    hostUrl: "https://meet.example",
+    setupTicket: "ticket-crossrepo",
+  });
+  expect(callbackUrl).toBeDefined();
+  const verified = parseTakosumiConnectCallback({
+    callbackUrl: callbackUrl!,
+    adapter: productAdapter,
+    expectedNonce: nonce,
+    requireVerifiedNonce: true,
+  });
+  expect(verified.roundtripVerified).toBe(true);
+  expect(verified.payload.handoffNonce).toBe(nonce);
+  expect(verified.payload.hostUrl).toBe("https://meet.example");
 });

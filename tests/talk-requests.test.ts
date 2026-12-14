@@ -13,7 +13,7 @@ const originalFetch = globalThis.fetch;
 const subjects: ReturnType<typeof createTalkController>[] = [];
 afterEach(() => { subjects.splice(0).forEach(c => c.dispose()); globalThis.fetch = originalFetch; });
 function subject() {
-  const c = createTalkController({ session, refreshHome: async () => {}, observedMessageIds: () => [] });
+  const c = createTalkController({ session, actorApId: "me", refreshHome: async () => {}, observedMessageIds: () => [] });
   subjects.push(c); return c;
 }
 function deferred<T>() {

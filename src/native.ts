@@ -6,7 +6,7 @@ import {
   requestPermissions,
   scan,
 } from "@tauri-apps/plugin-barcode-scanner";
-import { authenticate } from "@tauri-apps/plugin-biometric";
+import { authenticate, checkStatus } from "@tauri-apps/plugin-biometric";
 import { writeText } from "@tauri-apps/plugin-clipboard-manager";
 import { getCurrent, onOpenUrl } from "@tauri-apps/plugin-deep-link";
 import { fetch as tauriFetch } from "@tauri-apps/plugin-http";
@@ -21,6 +21,7 @@ import { load } from "@tauri-apps/plugin-store";
 import { Stronghold } from "@tauri-apps/plugin-stronghold";
 import {
   createTauriMobileDefaultProductBridge,
+  createTauriSafeFetch,
   detectTauriRuntime,
   type NativeBridge,
 } from "@takosjp/mobile-kit";
@@ -28,7 +29,9 @@ import { productAdapter } from "./product.ts";
 import { mobilePushPlugin } from "./mobile-push.ts";
 
 export function createProductNativeBridge(): NativeBridge {
-  if (detectTauriRuntime()) globalThis.fetch = tauriFetch as typeof fetch;
+  if (detectTauriRuntime()) {
+    globalThis.fetch = createTauriSafeFetch(tauriFetch) as typeof fetch;
+  }
   const opener = { openUrl };
   return createTauriMobileDefaultProductBridge({
     productAdapter,
@@ -47,7 +50,7 @@ export function createProductNativeBridge(): NativeBridge {
       checkPermissions,
       requestPermissions,
     },
-    biometric: { authenticate },
+    biometric: { authenticate, checkStatus },
     clipboard: { writeText },
     mobilePush: mobilePushPlugin,
   });

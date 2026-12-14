@@ -117,6 +117,8 @@ export function createYurumeetMobileApp(
     isActive: () => boolean;
   }) {
     const [home, setHome] = createSignal(context.home);
+    const [homeError, setHomeError] = createSignal("");
+    const [retryingHome, setRetryingHome] = createSignal(false);
     const [session, setSession] = createSignal(context.session);
     const [binding, setBinding] = createSignal<{ key: string; store: ReturnType<typeof createTalkRecoveryStore> }>();
     const [bindingError, setBindingError] = createSignal("");
@@ -125,7 +127,7 @@ export function createYurumeetMobileApp(
     createEffect(() => {
       bindingRetry();
       const currentSession = session(), currentHome = home(), identity = talkSessionIdentity(currentSession);
-      if (selectedSession !== identity) { selectedSession = identity; setBinding(undefined); }
+      if (selectedSession !== identity) { selectedSession = identity; setBinding(undefined); setBindingError(""); }
       const epoch = ++selectionEpoch;
       if (!currentHome) return;
       let live = true;
@@ -154,8 +156,16 @@ export function createYurumeetMobileApp(
     const release = loader.mount(context, (snapshot) => batch(() => {
       setSession(snapshot.session);
       setHome(snapshot.home);
+      setHomeError(snapshot.homeError ?? "");
     }));
     onCleanup(release);
+    async function retryHome() {
+      if (retryingHome()) return;
+      setRetryingHome(true);
+      try { await context.refreshHome(); }
+      catch { /* loader publishes the latest homeError */ }
+      finally { setRetryingHome(false); }
+    }
     return (
       <>
         <HostRouteNoticeBanner
@@ -163,10 +173,19 @@ export function createYurumeetMobileApp(
           session={session()}
           onDismiss={() => setRouteNotice(undefined)}
         />
-        <Show when={binding()} keyed fallback={<div role="status">
-          <p>{bindingError() || "安全な下書き保存先を確認中…"}</p>
-          <Show when={bindingError()}><button type="button" class="text-button" onClick={() => setBindingRetry(value => value + 1)}>保存先を再確認</button></Show>
-        </div>}>{selected => <TalkScreen
+        <Show when={binding()} keyed fallback={
+          <Show when={!home() && homeError()} fallback={<div role="status">
+            <p>{bindingError() || (home() ? "安全な下書き保存先を確認中…" : "トーク一覧を読み込み中…")}</p>
+            <Show when={bindingError()}><button type="button" class="text-button" onClick={() => setBindingRetry(value => value + 1)}>保存先を再確認</button></Show>
+          </div>}>
+            <div role="alert" class="talk-error">
+              <p>トーク一覧を読み込めませんでした。接続を確認してから再試行してください。</p>
+              <button type="button" class="text-button" disabled={retryingHome()} onClick={() => void retryHome()}>
+                {retryingHome() ? "再読み込み中…" : "トーク一覧を再読み込み"}
+              </button>
+            </div>
+          </Show>
+        }>{selected => <TalkScreen
           onBackTarget={setBackTarget}
           home={home()}
           session={session()}

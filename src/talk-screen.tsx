@@ -24,13 +24,26 @@ import { talkSessionIdentity } from "./talk-session.ts";
 import { TalkMedia } from "./talk-media.tsx";
 import type { createTalkRecoveryStore } from "./talk-recovery.ts";
 import type { TalkNotificationRequest } from "./talk-notification.ts";
-import type { TalkRequest } from "./talk-response.ts";
+import type { TalkContact, TalkMessage, TalkRequest } from "./talk-response.ts";
 import type { TalkMessageActionState } from "./talk-message-actions.ts";
 import {
   displayHostRoutePath,
   hostRouteNoticeFor,
   type HostRouteNotice,
 } from "./host-route.ts";
+
+/** Returns the visible sender label for incoming group/community messages. */
+export function talkMessageSenderLabel(
+  contact: Pick<TalkContact, "type">,
+  message: Pick<TalkMessage, "sender">,
+  currentActorApId?: string,
+): string | undefined {
+  if (contact.type !== "community") return undefined;
+  if (currentActorApId !== undefined && message.sender.ap_id === currentActorApId) {
+    return undefined;
+  }
+  return message.sender.name?.trim() || message.sender.preferred_username;
+}
 
 /** Shown when a link asked for a host screen that this app does not have. */
 export function HostRouteNoticeBanner(props: {
@@ -405,7 +418,7 @@ export function TalkScreen(props: {
                       {state().requests?.opening === item.id ? "確認中…" : "現在のトークを開く"}
                     </button>
                     <button type="button" class="text-button request-reject"
-                      disabled={state().requests?.needsRefresh || !!state().requests?.opening || state().requests?.rejecting || state().requests?.loading}
+                      disabled={state().requests?.needsRefresh || !!state().requests?.opening || state().requests?.rejecting || state().requests?.loading || (!!state().recovery && !state().recovery?.ready)}
                       onClick={() => controller.confirmRejectRequest(item)}>受信トークを拒否…</button>
                   </div>
                 </MobilePreviewCard>
@@ -508,6 +521,9 @@ export function TalkScreen(props: {
                         )}
                       </Show>
                       <MobilePreviewCard class="message-bubble">
+                        <Show when={talkMessageSenderLabel(contact(), message(), props.home?.actor.ap_id)}>
+                          {(senderLabel) => <strong class="message-sender">{senderLabel()}</strong>}
+                        </Show>
                         <p>
                           {message().content || (message().attachments?.length
                             ? `添付ファイル（${message().attachments?.length}件）`

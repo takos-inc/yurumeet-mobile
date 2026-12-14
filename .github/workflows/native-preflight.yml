@@ -1,6 +1,7 @@
 name: Native Preflight
 
 on:
+  pull_request:
   schedule:
     - cron: "41 3 * * 1"
   workflow_dispatch:
@@ -14,10 +15,10 @@ concurrency:
 
 env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
-  MOBILE_KIT_SOURCE_REF: 5f178a47d0cf97c5e47f88fb2620dbc8b82e87f2
-  TAKOSUMI_SOURCE_REF: 2045296016a91b6ba2ca5066fdfb622c8d8fd1e3
+  MOBILE_KIT_SOURCE_REF: 310285d47cb1fe8cacb4e4be49e26281250fb9e8
+  TAKOSUMI_SOURCE_REF: f169630707b85e21a1b543ce2403adb8ee4b7115
   YURUCOMMU_CORE_SOURCE_REF: 6e496f525e382fbfdb6e0752295caf2aca9d6f77
-  RUST_TOOLCHAIN: 1.93.1
+  RUST_TOOLCHAIN: 1.97.1
 
 jobs:
   preflight:

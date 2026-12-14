@@ -25,6 +25,19 @@ const defaultAdapters: ProductMobilePushTauriAdapters = {
 export function createProductMobilePushPluginModule(
   adapters: ProductMobilePushTauriAdapters = defaultAdapters,
 ): TauriMobilePushPluginModule {
+  const retainedCleanups = new Set<() => Promise<void>>();
+
+  async function drainRetainedCleanups(): Promise<void> {
+    for (const cleanup of [...retainedCleanups]) {
+      try {
+        await cleanup();
+        retainedCleanups.delete(cleanup);
+      } catch {
+        // Keep the unlisten handle retained until native cleanup succeeds.
+      }
+    }
+  }
+
   return {
     async requestPermission() {
       const result = await adapters.invoke<unknown>(
@@ -39,24 +52,35 @@ export function createProductMobilePushPluginModule(
       return readToken(result);
     },
     async unregister() {
+      await drainRetainedCleanups();
       await adapters.invoke(`${COMMAND_PREFIX}unregister`);
     },
     async onNotificationReceived(handler) {
+      await drainRetainedCleanups();
       return await addActivatedListener<TauriMobilePushNotification>(
         adapters,
         "notification-received",
         handler,
+        retainedCleanups,
       );
     },
     async onNotificationTapped(handler) {
+      await drainRetainedCleanups();
       return await addActivatedListener<TauriMobilePushNotification>(
         adapters,
         "notification-tapped",
         handler,
+        retainedCleanups,
       );
     },
     async onTokenRefresh(handler) {
-      return await addActivatedListener(adapters, "token-refresh", handler);
+      await drainRetainedCleanups();
+      return await addActivatedListener(
+        adapters,
+        "token-refresh",
+        handler,
+        retainedCleanups,
+      );
     },
   };
 }
@@ -69,31 +93,46 @@ async function addActivatedListener<
   adapters: ProductMobilePushTauriAdapters,
   event: PushEventName,
   handler: (payload: Payload) => void,
+  retainedCleanups: Set<() => Promise<void>>,
 ): Promise<{ readonly unregister: () => Promise<void> }> {
+  let disposed = false;
   const listener = await adapters.addPluginListener<Payload>(
     PLUGIN_NAME,
     event,
-    handler,
+    (payload) => {
+      if (!disposed) handler(payload);
+    },
   );
+  let listenerUnregistered = false;
+  let eventDeactivated = false;
+  const unregisterListener = async () => {
+    disposed = true;
+    if (!listenerUnregistered) {
+      await unregisterListenerWithRetry(listener);
+      listenerUnregistered = true;
+    }
+  };
   try {
     await setEventActive(adapters, event, true);
   } catch (error) {
     try {
-      await unregisterListenerWithRetry(listener);
+      await unregisterListener();
     } catch {
-      // Preserve the activation failure while still attempting native cleanup.
+      // Never discard a push unlisten handle after failed unlisten attempts;
+      // retain it so subsequent push lifecycle calls retry listener removal.
+      retainedCleanups.add(unregisterListener);
     }
     await deactivateEventWithRetry(adapters, event).catch(() => undefined);
     throw error;
   }
 
-  let registered = true;
   return {
     async unregister() {
-      if (!registered) return;
-      await unregisterListenerWithRetry(listener);
-      registered = false;
-      await deactivateEventWithRetry(adapters, event);
+      await unregisterListener();
+      if (!eventDeactivated) {
+        await deactivateEventWithRetry(adapters, event);
+        eventDeactivated = true;
+      }
     },
   };
 }

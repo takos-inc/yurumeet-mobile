@@ -58,7 +58,7 @@ body {
 .onboarding-brand {
   width: 92px;
   border-radius: 46% 46% 50% 50% / 55% 55% 45% 45%;
-  background: linear-gradient(145deg, #ff5054, #ff3035);
+  background: linear-gradient(145deg, #c92329, #a81c22);
   font-size: 1rem;
 }
 .password-sign-in {
@@ -125,7 +125,7 @@ body {
   height: 22px;
   place-items: center;
   border-radius: 999px;
-  background: #ff3b3f;
+  background: #c92329;
   color: #fff;
   font-size: 0.72rem;
 }
@@ -161,6 +161,13 @@ body {
 .message-list li.mine .message-bubble {
   border-radius: 18px 18px 6px;
   background: #ffe3e4;
+}
+.message-sender {
+  display: block;
+  margin-bottom: 4px;
+  color: var(--shell-strong);
+  font-size: 0.78rem;
+  overflow-wrap: anywhere;
 }
 .message-bubble p {
   margin: 0 0 4px;

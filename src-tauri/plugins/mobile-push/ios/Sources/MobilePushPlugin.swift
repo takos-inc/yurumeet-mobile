@@ -1,6 +1,5 @@
 import Foundation
 import ObjectiveC
-import Security
 import Tauri
 import UIKit
 import UserNotifications
@@ -114,6 +113,12 @@ private final class PushNotificationCenterDelegate: NSObject,
             MobilePushPlugin.instance?.publishNotification(
                 event: notificationReceivedEvent,
                 content: notification.request.content)
+            if #available(iOS 14.0, *) {
+                completionHandler([.banner, .list, .sound, .badge])
+            } else {
+                completionHandler([.alert, .sound, .badge])
+            }
+            return
         }
         if let forwarded = forwardedDelegate,
            forwarded.responds(
@@ -408,12 +413,28 @@ private func coercePushValue(_ value: Any) -> JSValue? {
 }
 
 private func apnsEnvironment() -> String? {
-    guard let task = SecTaskCreateFromSelf(nil),
-          let value = SecTaskCopyValueForEntitlement(
-              task, "aps-environment" as CFString, nil) as? String else {
-        return nil
+    if let url = Bundle.main.url(
+           forResource: "embedded", withExtension: "mobileprovision"),
+       let data = try? Data(contentsOf: url),
+       let start = data.range(of: Data("<?xml".utf8)),
+       let end = data.range(
+           of: Data("</plist>".utf8), in: start.lowerBound..<data.endIndex),
+       let plist = (try? PropertyListSerialization.propertyList(
+           from: data.subdata(in: start.lowerBound..<end.upperBound),
+           format: nil)) as? [String: Any],
+       let entitlements = plist["Entitlements"] as? [String: Any],
+       let value = entitlements["aps-environment"] as? String {
+        return mapApnsEnvironment(value)
     }
-    switch value {
+    if let configured = Bundle.main.object(
+           forInfoDictionaryKey: "TakosApnsEnvironment") as? String {
+        return mapApnsEnvironment(configured)
+    }
+    return nil
+}
+
+private func mapApnsEnvironment(_ raw: String) -> String? {
+    switch raw {
     case "development":
         return "sandbox"
     case "production":

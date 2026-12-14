@@ -100,6 +100,7 @@ interface Conversation {
   historyError: string;
   gaps: Map<string, { cursor: string | null; seen: Set<string> }>;
   pendingRead: boolean;
+  readObservedInitialized: boolean;
   acknowledged: Set<string>;
   homePending: boolean;
 }
@@ -126,6 +127,7 @@ export function createTalkController(options: {
   let sessionKey = talkSessionIdentity(session);
   let authority = 0;
   let view = 0;
+  let openGeneration = 0;
   let disposed = false;
   // A recovery port belongs to this controller's initial credential epoch.
   // A replacement epoch must construct its own controller/verified port.
@@ -143,6 +145,7 @@ export function createTalkController(options: {
   let loading = false;
   let loadingOlder = false;
   let readAbort: AbortController | undefined;
+  let historyAbort: AbortController | undefined;
   let receiveAbort: AbortController | undefined;
   let cancelReceive: (() => void) | undefined;
   let receiveFailed = false;
@@ -210,7 +213,7 @@ export function createTalkController(options: {
 
   function canSend(entry: Conversation | undefined): boolean {
     const draft = entry?.attachments?.snapshot();
-    return active(authority) && !recoveryRetired && recoveryLoaded && !recoveryError && !!entry && !!draft && !loading && !entry.sending && !entry.uncertain && !entry.editRecovery && !entry.messageActions?.state() &&
+    return active(authority) && !recoveryRetired && recoveryLoaded && !recoveryError && !!actorApId && !!entry && !!draft && !loading && !entry.sending && !entry.uncertain && !entry.editRecovery && !entry.messageActions?.state() &&
       (canSubmitMobileText({ value: entry.content, maxLength: 2000 }) || (!entry.content.trim() && draft.attachments.length > 0));
   }
 
@@ -275,6 +278,10 @@ export function createTalkController(options: {
     if (!options.recovery || recoveryRetired || !active(authority)) return;
     if (!recoveryLoaded) await restoreRecovery();
     if (!recoveryLoaded || recoveryRetired || !active(authority)) return;
+    if (savedRecoveryRevision === recoveryRevision && !recoveryError && recoveryDrafts().length === 0) {
+      if (recoveryContactError) { recoveryContactError = ""; publish(); }
+      return;
+    }
     const expected = authority;
     recoverySaving++; publish();
     try { await checkpointRecovery(expected); if (active(expected)) { recoveryError = ""; recoveryContactError = ""; } }
@@ -417,8 +424,13 @@ export function createTalkController(options: {
     if (!active(authority) || !recoveryLoaded) return;
     const key = JSON.stringify([item.contact.type, item.contact.apId]);
     if (recovered.get(key) !== item) return;
+    openGeneration += 1;
+    dismissNotification();
+    stopRequests();
+    stopReceive();
     const expected = authority, incarnation = ++view;
-    readAbort?.abort(); const read = new AbortController(); readAbort = read;
+    readAbort?.abort(); historyAbort?.abort(); historyAbort = undefined;
+    const read = new AbortController(); readAbort = read;
     try {
       const contact = await loadTalkRecoveryContact(session, { type: item.contact.type, ap_id: item.contact.apId }, read.signal);
       if (active(expected) && view === incarnation && !read.signal.aborted) { recoveryContactError = ""; await open(contact); }
@@ -464,6 +476,7 @@ export function createTalkController(options: {
 
   async function openNotification(request: TalkNotificationRequest, recipient: string) {
     if (!active(authority) || !notificationForeground() || request.sessionKey !== sessionKey) return;
+    openGeneration += 1;
     stopRequests();
     notificationAbort?.abort();
     const read = new AbortController();
@@ -475,9 +488,13 @@ export function createTalkController(options: {
     try {
       const contact = await loadTalkNotificationContact(session, request, recipient, read.signal, owns);
       if (!owns()) return;
+      if (!recoveryLoaded) {
+        await awaitWithAbort(restoreRecovery(), read.signal);
+        if (!owns()) return;
+      }
       notificationAbort = undefined;
       notification = undefined;
-      await open(contact);
+      await open(contact, false, { skipRecoveryRestore: true });
     } catch (cause) {
       if (!owns()) return;
       notification = { request, recipient, loading: false,
@@ -487,8 +504,17 @@ export function createTalkController(options: {
       publish();
     } finally {
       if (notificationAbort === read) {
-        if (notificationForeground()) notificationAbort = undefined;
-        else { suspendNotification(); publish(); }
+        notificationAbort = undefined;
+        if (!notificationForeground()) {
+          if (notification) {
+            notification = { ...notification, loading: false,
+              error: "通知先の確認を中断しました。画面に戻ってから再確認してください。" };
+          }
+          publish();
+        } else if (notification?.loading) {
+          notification = undefined;
+          publish();
+        }
       }
     }
   }
@@ -510,12 +536,15 @@ export function createTalkController(options: {
 
   async function showRequests() {
     if (!active(authority)) return;
+    openGeneration += 1;
     dismissNotification();
     stopRequests();
     stopReceive();
     view += 1;
     readAbort?.abort();
     readAbort = undefined;
+    historyAbort?.abort();
+    historyAbort = undefined;
     selected = undefined;
     loading = false;
     loadingOlder = false;
@@ -534,7 +563,10 @@ export function createTalkController(options: {
     const owns = () => active(expected) && requestsVisible && view === incarnation && requestAbort === read && !read.signal.aborted;
     publish();
     try {
-      const items = await loadTalkRequests(session, read.signal);
+      const [items] = await Promise.all([
+        loadTalkRequests(session, read.signal),
+        recoveryLoaded ? Promise.resolve() : awaitWithAbort(restoreRecovery(), read.signal),
+      ]);
       if (!owns()) return;
       requestItems = items;
       requestNeedsRefresh = false;
@@ -575,14 +607,21 @@ export function createTalkController(options: {
   }
 
   function peerSendUnresolved(item: TalkRequest) {
-    const entry = conversations.get(JSON.stringify(["user", item.sender.ap_id]));
+    const key = JSON.stringify(["user", item.sender.ap_id]);
+    const entry = conversations.get(key);
     const action = entry?.messageActions?.state();
-    return !!entry && (entry.sending || entry.uncertain || !!action?.pending || (!!action?.needsReadback && !action.canCancel));
+    if (entry && (entry.sending || entry.uncertain || !!entry.editRecovery?.attempted || !!action?.pending || (!!action?.needsReadback && !action.canCancel))) {
+      return true;
+    }
+    const saved = recovered.get(key);
+    return !!saved && (saved.sendState !== "draft" || !!saved.edit?.attempted);
   }
 
   function confirmRejectRequest(item: TalkRequest) {
     if (!currentRequest(item)) return;
-    if (peerSendUnresolved(item)) {
+    if (options.recovery && (!recoveryLoaded || recoveryRetired)) {
+      requestError = "保存済みの下書き・送信結果を確認できるまで受信トークを拒否できません。下書きの確認を再試行してください。";
+    } else if (peerSendUnresolved(item)) {
       requestError = "この相手への送信結果または変更結果が未確認です。先にトークを開いて確認してください。";
     } else {
       requestConfirmation = item;
@@ -595,7 +634,7 @@ export function createTalkController(options: {
 
   async function rejectRequest() {
     const item = requestConfirmation;
-    if (!item || !currentRequest(item) || peerSendUnresolved(item)) return;
+    if (!item || !currentRequest(item) || (options.recovery && (!recoveryLoaded || recoveryRetired)) || peerSendUnresolved(item)) return;
     requestConfirmation = undefined;
     // From dispatch until a successful list read, the outcome is unconfirmed.
     // Closing/canceling the view cannot undo a committed server deletion.
@@ -654,7 +693,7 @@ export function createTalkController(options: {
   async function refreshLatest(readPage = true) {
     const entry = selected;
     if (!canReceive() || !entry || receiveAbort) return;
-    if (!readPage && (receiveFailed || (!entry.homePending && (!entry.pendingRead || entry.gaps.size > 0)) ||
+    if (!readPage && (receiveFailed || !entry.readObservedInitialized || (!entry.homePending && (!entry.pendingRead || entry.gaps.size > 0)) ||
       options.receive?.canMarkRead?.() === false)) return;
     if (loading || loadingOlder || entry.sending) { scheduleReceive(); return; }
     const expected = authority, incarnation = view, requestSession = session;
@@ -665,6 +704,11 @@ export function createTalkController(options: {
     const owns = () => receiveAbort === read && !read.signal.aborted && canReceive() && current(expected, incarnation, entry);
     publish();
     try {
+      if (!entry.readObservedInitialized) {
+        await initializeObservedTalkRead(requestSession, entry.contact, read.signal);
+        if (!owns()) return;
+        entry.readObservedInitialized = true;
+      }
       if (readPage) {
         const page = await loadTalkMessagePage(requestSession, entry.contact, read.signal);
         if (!owns()) return;
@@ -729,7 +773,9 @@ export function createTalkController(options: {
   }
 
   function mergeLatest(entry: Conversation, page: TalkMessagePage) {
-    const previous = entry.messages;
+    // Anchor continuity only on messages received from contiguous server pages,
+    // never on locally appended send ACKs that have not yet appeared on a page.
+    const previous = entry.messages.filter(message => !entry.confirmed.has(message.id));
     const positions = new Map(previous.map((message, index) => [message.id, index]));
     const firstKnown = page.messages.find(message => positions.has(message.id));
     const anchor = firstKnown ? positions.get(firstKnown.id)! : previous.length;
@@ -764,7 +810,7 @@ export function createTalkController(options: {
         readError: "", sendError: "", sendOutcome: 0, confirmed: new Map(),
         hasMore: undefined, nextCursor: null, cursors: new Set(), historyError: "",
         gaps: new Map(),
-        pendingRead: false, homePending: false, acknowledged: new Set(),
+        pendingRead: false, readObservedInitialized: false, homePending: false, acknowledged: new Set(),
       };
       conversations.set(key, entry);
       const owned = entry, expected = authority;
@@ -782,7 +828,7 @@ export function createTalkController(options: {
         message: id => owned.messages.find(message => message.id === id),
         pauseReads() {
           if (selected !== owned) return;
-          dismissNotification(); stopReceive(); view += 1; readAbort?.abort(); readAbort = undefined;
+          dismissNotification(); stopReceive(); view += 1; readAbort?.abort(); readAbort = undefined; historyAbort?.abort(); historyAbort = undefined;
         },
         adopt(message) {
           owned.messages = owned.messages.map(previous => previous.id === message.id ? message : previous);
@@ -813,10 +859,15 @@ export function createTalkController(options: {
     return entry;
   }
 
-  async function open(contact: TalkContact, fromRequest = false) {
+  async function open(contact: TalkContact, fromRequest = false, openOptions?: { skipRecoveryRestore?: boolean }) {
     if (!active(authority)) return;
     const openingEpoch = authority;
-    if (!recoveryLoaded) { await restoreRecovery(); if (!active(openingEpoch)) return; }
+    const openingGen = ++openGeneration;
+    dismissNotification();
+    if (!recoveryLoaded && !openOptions?.skipRecoveryRestore) {
+      await restoreRecovery();
+      if (!active(openingEpoch) || openGeneration !== openingGen) return;
+    }
     selected?.messageActions?.abortRead();
     dismissNotification();
     stopRequests();
@@ -827,6 +878,8 @@ export function createTalkController(options: {
     const expected = authority;
     const incarnation = ++view;
     readAbort?.abort();
+    historyAbort?.abort();
+    historyAbort = undefined;
     const read = new AbortController();
     readAbort = read;
     const requestSession = session;
@@ -838,6 +891,7 @@ export function createTalkController(options: {
     entry.confirmed.clear();
     entry.gaps.clear();
     entry.pendingRead = false;
+    entry.readObservedInitialized = false;
     entry.acknowledged.clear();
     entry.homePending = false;
     loading = true;
@@ -848,6 +902,7 @@ export function createTalkController(options: {
     try {
       await initializeObservedTalkRead(requestSession, contact, read.signal);
       if (!current(expected, incarnation, entry)) return;
+      entry.readObservedInitialized = true;
       const page = await loadTalkMessagePage(requestSession, contact, read.signal);
       if (!current(expected, incarnation, entry)) return;
       const { messages } = page;
@@ -898,8 +953,8 @@ export function createTalkController(options: {
     const cursor = entry.nextCursor;
     const requestSession = session;
     const read = new AbortController();
-    readAbort?.abort();
-    readAbort = read;
+    historyAbort?.abort();
+    historyAbort = read;
     loadingOlder = true;
     entry.historyError = "";
     publish();
@@ -922,7 +977,7 @@ export function createTalkController(options: {
         entry.historyError = errorMessage(cause, "以前のメッセージを読み込めませんでした。");
       }
     } finally {
-      if (readAbort === read) readAbort = undefined;
+      if (historyAbort === read) historyAbort = undefined;
       if (current(expected, incarnation, entry)) {
         loadingOlder = false;
         publish();
@@ -937,8 +992,8 @@ export function createTalkController(options: {
     stopReceive();
     const expected = authority, incarnation = view, requestSession = session, cursor = gap.cursor;
     const read = new AbortController();
-    readAbort?.abort();
-    readAbort = read;
+    historyAbort?.abort();
+    historyAbort = read;
     loadingOlder = true;
     entry.historyError = "";
     publish();
@@ -973,6 +1028,7 @@ export function createTalkController(options: {
         if (page.nextCursor) seen.add(page.nextCursor);
         entry.gaps.set(page.messages[0]!.id, { cursor: page.nextCursor, seen });
       }
+      for (const message of page.messages) entry.confirmed.delete(message.id);
       entry.messages = appendUniqueMobileItemsById(
         appendUniqueMobileItemsById(prefix, page.messages), newer,
       );
@@ -984,7 +1040,7 @@ export function createTalkController(options: {
     } catch (cause) {
       if (current(expected, incarnation, entry)) entry.historyError = errorMessage(cause, "間のメッセージを読み込めませんでした。");
     } finally {
-      if (readAbort === read) readAbort = undefined;
+      if (historyAbort === read) historyAbort = undefined;
       if (current(expected, incarnation, entry)) {
         loadingOlder = false;
         publish();
@@ -995,6 +1051,7 @@ export function createTalkController(options: {
 
   function back() {
     if (disposed) return;
+    openGeneration += 1;
     selected?.messageActions?.abortRead();
     const inbox = returnToRequests;
     stopRequests();
@@ -1003,6 +1060,8 @@ export function createTalkController(options: {
     view += 1;
     readAbort?.abort();
     readAbort = undefined;
+    historyAbort?.abort();
+    historyAbort = undefined;
     selected = undefined;
     loading = false;
     loadingOlder = false;
@@ -1033,11 +1092,12 @@ export function createTalkController(options: {
 
   async function send() {
     const entry = selected;
-    if (!entry || !canSend(entry)) { publish(); return; }
+    if (!entry || !actorApId || !canSend(entry)) { publish(); return; }
     clearTimeout(recoveryTimer); recoveryTimer = undefined;
     const draft = entry.attachments?.snapshot();
     if (!draft) { publish(); return; }
     const expected = authority;
+    const expectedSender = actorApId;
     const requestSession = session;
     const contact = entry.contact;
     const content = entry.content;
@@ -1069,8 +1129,8 @@ export function createTalkController(options: {
       }
       dispatched = true;
       const message = contact.type === "community"
-        ? await sendCommunityMessage(requestSession, contact.ap_id, content, abort.signal, draft.attachments, actorApId)
-        : await sendUserMessage(requestSession, contact.ap_id, content, abort.signal, draft.attachments, actorApId);
+        ? await sendCommunityMessage(requestSession, contact.ap_id, content, abort.signal, draft.attachments, expectedSender)
+        : await sendUserMessage(requestSession, contact.ap_id, content, abort.signal, draft.attachments, expectedSender);
       if (!active(expected)) return;
       accepted = true;
       entry.sendIntent = undefined;
@@ -1158,10 +1218,13 @@ export function createTalkController(options: {
     notificationAbort = undefined;
     notification = undefined;
     stopReceive();
+    openGeneration += 1;
     authority += 1;
     view += 1;
     readAbort?.abort();
     readAbort = undefined;
+    historyAbort?.abort();
+    historyAbort = undefined;
     for (const entry of conversations.values()) { entry.sendAbort?.abort(); entry.messageActions?.dispose(); entry.attachments?.dispose(); }
     conversations.clear();
     selected = undefined;
@@ -1188,12 +1251,15 @@ export function createTalkController(options: {
     notificationAbort = undefined;
     notification = undefined;
     stopReceive();
+    openGeneration += 1;
     disposed = true;
     expiredReview = undefined; expiredReviewEpoch++;
     authority += 1;
     view += 1;
     readAbort?.abort();
     readAbort = undefined;
+    historyAbort?.abort();
+    historyAbort = undefined;
     for (const entry of conversations.values()) { entry.sendAbort?.abort(); entry.messageActions?.dispose(); entry.attachments?.dispose(); }
     conversations.clear();
     selected = undefined;
@@ -1222,6 +1288,18 @@ export function createTalkController(options: {
     readVisible: () => { void refreshLatest(false); }, dispose };
 }
 
+
+function awaitWithAbort(work: Promise<void>, signal: AbortSignal): Promise<void> {
+  if (signal.aborted) return Promise.reject(signal.reason ?? new Error("Aborted"));
+  return new Promise<void>((resolve, reject) => {
+    const onAbort = () => reject(signal.reason ?? new Error("Aborted"));
+    signal.addEventListener("abort", onAbort, { once: true });
+    work.then(
+      () => { signal.removeEventListener("abort", onAbort); resolve(); },
+      (cause) => { signal.removeEventListener("abort", onAbort); reject(cause); },
+    );
+  });
+}
 
 function errorMessage(cause: unknown, fallback: string) {
   return cause instanceof Error ? cause.message : fallback;
