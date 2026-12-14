@@ -152,15 +152,12 @@ test("a distant advertised expiry cannot overflow the browser timer into a busy 
 
 test("the installed native JS upload preserves multipart bytes and refuses redirects", async () => {
   const previous = Object.getOwnPropertyDescriptor(globalThis, "window"), calls: string[] = [], ack = upload(); let bodyReads = 0;
-  Object.defineProperty(globalThis, "window", { configurable: true, value: { __TAURI_INTERNALS__: { invoke: async (command: string, args: unknown, options?: { headers?: Record<string, string> }) => {
+  Object.defineProperty(globalThis, "window", { configurable: true, value: { __TAURI_INTERNALS__: { invoke: async (command: string, args: { clientConfig?: { headers: [string, string][]; data: number[]; url: string; method: string; maxRedirections: number } }) => {
     calls.push(command);
     if (command === "plugin:http|fetch") {
-      const rawConfig = options?.headers?.["client-config"];
-      const config = JSON.parse(decodeURIComponent(rawConfig ?? "")) as { headers: [string, string][]; url: string; method: string; maxRedirections: number };
-      expect(config.maxRedirections).toBe(0); expect(config.url).toBe(session.hostUrl + "/api/media/upload"); expect(config.method).toBe("POST");
+      const config = args.clientConfig!; expect(config.maxRedirections).toBe(0); expect(config.url).toBe(session.hostUrl + "/api/media/upload"); expect(config.method).toBe("POST");
       const headers = new Headers(config.headers); expect(headers.get("authorization")).toBe("Bearer synthetic-attachment-session"); expect(headers.get("content-type")).toStartWith("multipart/form-data; boundary="); expect(headers.has("cookie") || headers.has("referer")).toBe(false);
-      const bodyBytes = args instanceof Uint8Array ? new Uint8Array(args) : new Uint8Array(args as ArrayBuffer);
-      const form = await new Request(config.url, { method: "POST", headers, body: bodyBytes }).formData(); const file = form.get("file") as File;
+      const form = await new Request(config.url, { method: "POST", headers, body: new Uint8Array(config.data) }).formData(); const file = form.get("file") as File;
       expect(file.name).toBe("Native.png"); expect(file.type).toBe("image/png"); expect(new Uint8Array(await file.arrayBuffer())).toEqual(new Uint8Array(await png().arrayBuffer())); return 1;
     }
     if (command === "plugin:http|fetch_send") return { status: 200, statusText: "OK", url: session.hostUrl + "/api/media/upload", headers: [["content-type", "application/json"]], rid: 2 };

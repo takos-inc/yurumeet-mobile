@@ -66,7 +66,7 @@ test("product native bridge installs createTauriSafeFetch and wires biometric ch
       value: {
         invoke: async (
           command: string,
-          _payload: unknown,
+          payload: unknown,
           options?: { headers?: Record<string, string> },
         ) => {
           commands.push(command);
@@ -74,11 +74,12 @@ test("product native bridge installs createTauriSafeFetch and wires biometric ch
             return { isAvailable: true, biometryType: 1 };
           }
           if (command === "plugin:http|fetch") {
+            const payloadConfig = (payload as { clientConfig?: { maxRedirections?: number } } | undefined)?.clientConfig;
             const rawConfig = options?.headers?.["client-config"];
-            const config = rawConfig
+            const headerConfig = rawConfig
               ? (JSON.parse(decodeURIComponent(rawConfig)) as { maxRedirections?: number })
               : undefined;
-            capturedMaxRedirections = config?.maxRedirections;
+            capturedMaxRedirections = (payloadConfig ?? headerConfig)?.maxRedirections;
             return 1;
           }
           if (command === "plugin:http|fetch_send") {

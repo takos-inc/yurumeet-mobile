@@ -119,20 +119,12 @@ test("the whole-body deadline rejects a stalled read without transport cooperati
 
 test("the installed native JS transport dispatches zero redirects and refuses a redirect response", async () => {
   const previous = Object.getOwnPropertyDescriptor(globalThis, "window"), commands: string[] = [], body = deferred<number[]>();
-  const invoke = async (
-    command: string,
-    _args: unknown,
-    options?: { headers?: Record<string, string> },
-  ) => {
+  const invoke = async (command: string, args: { clientConfig?: { maxRedirections?: number; url?: string; headers?: string[][] } }) => {
     commands.push(command);
     if (command === "plugin:http|fetch") {
-      const rawConfig = options?.headers?.["client-config"];
-      const config = rawConfig
-        ? (JSON.parse(decodeURIComponent(rawConfig)) as { maxRedirections?: number; url?: string; headers?: string[][] })
-        : undefined;
-      expect(config?.maxRedirections).toBe(0); expect(config?.url).toBe(session.hostUrl + path);
-      expect(config?.headers).toContainEqual(["authorization", "Bearer synthetic-media-session"]);
-      expect(config?.headers?.some(([name]) => ["cookie", "referer"].includes(name))).toBe(false); return 1;
+      expect(args.clientConfig?.maxRedirections).toBe(0); expect(args.clientConfig?.url).toBe(session.hostUrl + path);
+      expect(args.clientConfig?.headers).toContainEqual(["authorization", "Bearer synthetic-media-session"]);
+      expect(args.clientConfig?.headers?.some(([name]) => ["cookie", "referer"].includes(name))).toBe(false); return 1;
     }
     if (command === "plugin:http|fetch_send") return { status: 302, statusText: "Found", url: session.hostUrl + path, headers: [["location", "https://never-requested.example/photo.png"]], rid: 2 };
     if (command === "plugin:http|fetch_read_body") return body.promise;
