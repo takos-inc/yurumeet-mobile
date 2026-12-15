@@ -14,7 +14,7 @@ concurrency:
 
 env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
-  MOBILE_KIT_SOURCE_REF: 310285d47cb1fe8cacb4e4be49e26281250fb9e8
+  MOBILE_KIT_SOURCE_REF: b9d82f8e91c27175f4bbd8d7bc7ca6d2b3625a61
   # Must exist on takos-inc/takosumi. A workstation-local commit here fails every
   # PR at checkout with "upload-pack: not our ref".
   TAKOSUMI_SOURCE_REF: f169630707b85e21a1b543ce2403adb8ee4b7115

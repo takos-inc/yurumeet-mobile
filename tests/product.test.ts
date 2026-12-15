@@ -296,7 +296,7 @@ test("Android MobilePushPlugin guards Firebase absence and tracks activation per
   expect(runtime).toContain("event in activatedEvents");
   expect(runtime).not.toContain("activeListeners");
   expect(runtime).not.toContain("if (plugin == null) plugin = current");
-  expect(plugin).toContain("FirebaseApp.getApps(activity).isEmpty()");
+  expect(plugin).toContain("FirebaseApp.getApps(appContext).isNotEmpty()");
   expect(plugin).toContain("catch (_: IllegalStateException)");
   expect(plugin).toContain("MobilePushRuntime.deactivate(event, this)");
 });
@@ -367,11 +367,12 @@ test("all checked-in iOS icons are opaque RGB PNGs and Android icon values do no
   ]);
 });
 
-test("native bridge uses createTauriSafeFetch and wires biometric checkStatus", async () => {
+test("native bridge installs routed Tauri safe global fetch and wires biometric checkStatus", async () => {
   const nativeSource = await Bun.file(
     new URL("../src/native.ts", import.meta.url),
   ).text();
-  expect(nativeSource).toContain("createTauriSafeFetch(tauriFetch)");
+  expect(nativeSource).toContain("installTauriSafeGlobalFetch(tauriFetch)");
+  expect(nativeSource).not.toContain("globalThis.fetch =");
   expect(nativeSource).toContain("checkStatus");
   expect(nativeSource).toContain("biometric: { authenticate, checkStatus }");
 });

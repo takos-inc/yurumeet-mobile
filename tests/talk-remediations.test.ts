@@ -1048,3 +1048,305 @@ test("P2-6: TalkHomeBridge renders error/retry UI on cold-load failure instead o
     await app.disposeAndroidBack();
   }
 });
+
+// --- Round 4 P1: Preserve gap metadata across failed reopens ---
+test("R4-P1: failed reopen preserves gap metadata so foreground mergeLatest keeps gaps and blocks read ACK past the gap", async () => {
+  let latestMode: "initial" | "burst" | "fail-reopen" | "recover-burst" | "clean-reopen" = "initial";
+  let ackCalls = 0;
+  let scheduled: (() => void) | undefined;
+
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = new URL(String(input));
+    if (url.pathname.endsWith("/read-observed/init")) return observedInitAck();
+    if (url.pathname.endsWith("/read-observed")) {
+      ackCalls += 1;
+      return observedMessageAck(init);
+    }
+    const before = url.searchParams.get("before");
+    if (before?.endsWith("msg-056")) {
+      return Response.json({
+        messages: Array.from({ length: 50 }, (_, i) => makeMessage(6 + i)),
+        has_more: true,
+      });
+    }
+    if (before?.endsWith("msg-006")) {
+      return Response.json({
+        messages: Array.from({ length: 5 }, (_, i) => makeMessage(1 + i)),
+        has_more: false,
+      });
+    }
+    if (latestMode === "initial") {
+      return Response.json({
+        messages: Array.from({ length: 5 }, (_, i) => makeMessage(1 + i)),
+        has_more: false,
+      });
+    }
+    if (latestMode === "burst") {
+      return Response.json({
+        messages: Array.from({ length: 50 }, (_, i) => makeMessage(56 + i)),
+        has_more: true,
+      });
+    }
+    if (latestMode === "fail-reopen") {
+      return Response.json({ error: "temporary outage" }, { status: 503 });
+    }
+    if (latestMode === "recover-burst") {
+      return Response.json({
+        messages: Array.from({ length: 50 }, (_, i) => makeMessage(57 + i)),
+        has_more: true,
+      });
+    }
+    return Response.json({
+      messages: Array.from({ length: 50 }, (_, i) => makeMessage(57 + i)),
+      has_more: true,
+    });
+  }) as typeof fetch;
+
+  const c = createTalkController({
+    session,
+    actorApId: me,
+    refreshHome: async () => {},
+    observedMessageIds: () => c.state().messages.map((m) => m.id),
+    receive: {
+      isForeground: () => true,
+      schedule: (work) => {
+        scheduled = work;
+        return () => { if (scheduled === work) scheduled = undefined; };
+      },
+    },
+  });
+  controllers.push(c);
+
+  // 1) Initial open loads msgs 1..5 cleanly.
+  await c.open(alice);
+  expect(c.state().gaps).toEqual([]);
+  const acksAfterInitial = ackCalls;
+
+  // 2) Live poll jumps to msgs 56..105 -> creates an unfilled gap before msg-056.
+  latestMode = "burst";
+  const tick = scheduled;
+  scheduled = undefined;
+  tick?.();
+  for (let i = 0; i < 60 && c.state().gaps.length === 0; i += 1) {
+    await Promise.resolve();
+  }
+  expect(c.state().gaps).toEqual([{ beforeId: "msg-056", canLoad: true }]);
+  expect(ackCalls).toBe(acksAfterInitial);
+
+  // 3) Reopen fails on GET /messages (503) -> MUST preserve existing gap metadata!
+  latestMode = "fail-reopen";
+  await c.open(alice);
+  expect(c.state().error).not.toBe("");
+  expect(c.state().gaps).toEqual([{ beforeId: "msg-056", canLoad: true }]);
+
+  // 4) Subsequent foreground refreshLatest merges msgs 57..106 on top of discontinuous history.
+  // Gap before msg-056 MUST survive and read ACK MUST NOT advance past the gap!
+  latestMode = "recover-burst";
+  c.foregroundChanged();
+  for (let i = 0; i < 60 && !c.state().messages.some((m) => m.id === "msg-106"); i += 1) {
+    await Promise.resolve();
+  }
+  for (let i = 0; i < 20; i += 1) await Promise.resolve();
+  expect(c.state().error).toBe("");
+  expect(c.state().gaps).toEqual([{ beforeId: "msg-056", canLoad: true }]);
+  expect(ackCalls).toBe(acksAfterInitial);
+
+  // 5) Gap remains loadable to recover missing messages 6..55 and 1..5.
+  await c.loadGap("msg-056");
+  expect(c.state().gaps).toEqual([{ beforeId: "msg-006", canLoad: true }]);
+
+  // 6) When reopen succeeds while an unfilled gap still exists, fresh latest page clears the old gap.
+  latestMode = "clean-reopen";
+  await c.open(alice);
+  expect(c.state().gaps).toEqual([]);
+  expect(c.state().messages).toHaveLength(50);
+});
+
+test("R4-P1b: failed reopen preserves confirmed local send provenance so foreground recovery still detects history gaps", async () => {
+  let phase: "initial" | "fail-reopen" | "burst" = "initial";
+  const ackedIds: string[][] = [];
+
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = new URL(String(input));
+    if (url.pathname.endsWith("/read-observed/init")) return observedInitAck();
+    if (url.pathname.endsWith("/read-observed")) {
+      ackedIds.push((JSON.parse(String(init?.body)) as { message_ids: string[] }).message_ids);
+      return observedMessageAck(init);
+    }
+    if (init?.method === "POST" && url.pathname.endsWith("/messages")) {
+      return Response.json({
+        message: makeMessage(15, {
+          content: "My local message",
+          sender: { ap_id: me, preferred_username: "me", name: "Me" },
+        }),
+      });
+    }
+    if (phase === "initial") {
+      return Response.json({
+        messages: [makeMessage(1), makeMessage(2), makeMessage(3)],
+        has_more: false,
+      });
+    }
+    if (phase === "fail-reopen") {
+      return Response.json({ error: "temporary outage" }, { status: 503 });
+    }
+    return Response.json({
+      messages: Array.from({ length: 50 }, (_, i) => makeMessage(15 + i)),
+      has_more: true,
+    });
+  }) as typeof fetch;
+
+  const c = createTalkController({
+    session,
+    actorApId: me,
+    refreshHome: async () => {},
+    observedMessageIds: () => c.state().messages.map((m) => m.id),
+    receive: { isForeground: () => true, schedule: () => () => {} },
+  });
+  controllers.push(c);
+
+  await c.open(alice);
+  const acksBeforeBurst = ackedIds.length;
+  c.setDraft("My local message");
+  await c.send();
+  expect(c.state().messages.map((m) => m.id)).toEqual(["msg-001", "msg-002", "msg-003", "msg-015"]);
+
+  // Reopen fails with 503 -> must preserve msg-015 in entry.confirmed so it is NOT treated as a contiguous server anchor.
+  phase = "fail-reopen";
+  await c.open(alice);
+  expect(c.state().error).not.toBe("");
+
+  // Foreground recovery returns msgs 15..64 -> MUST create a gap before msg-015 and NOT ACK past the gap!
+  phase = "burst";
+  c.foregroundChanged();
+  for (let i = 0; i < 60 && c.state().messages.length < 53; i += 1) {
+    await Promise.resolve();
+  }
+  for (let i = 0; i < 20; i += 1) await Promise.resolve();
+  expect(c.state().gaps).toEqual([{ beforeId: "msg-015", canLoad: true }]);
+  expect(ackedIds.length).toBe(acksBeforeBurst);
+});
+
+test("R4-P2b: failed reopen after init on a previously opened conversation still sends observed read receipts on foreground recovery", async () => {
+  let pageStatus = 200;
+  let visible: string[] = ["msg-001"];
+  const ackBatches: string[][] = [];
+
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const path = new URL(String(input)).pathname;
+    if (path.endsWith("/read-observed/init")) return observedInitAck();
+    if (path.endsWith("/read-observed")) {
+      ackBatches.push((JSON.parse(String(init?.body)) as { message_ids: string[] }).message_ids);
+      return observedMessageAck(init);
+    }
+    if (pageStatus !== 200) {
+      return Response.json({ error: "outage" }, { status: pageStatus });
+    }
+    return Response.json({ messages: [makeMessage(1), makeMessage(2)], has_more: false });
+  }) as typeof fetch;
+
+  const c = createTalkController({
+    session,
+    actorApId: me,
+    refreshHome: async () => {},
+    observedMessageIds: () => visible,
+    receive: { isForeground: () => true, schedule: () => () => {} },
+  });
+  controllers.push(c);
+
+  // First open succeeds (sets recoveryRead=true, acknowledges msg-001).
+  await c.open(alice);
+  expect(ackBatches).toEqual([["msg-001"]]);
+
+  // Reopen succeeds at init, fails GET /messages (503).
+  pageStatus = 503;
+  await c.open(alice);
+  expect(c.state().error).not.toBe("");
+
+  // Foreground recovery returns the SAME message IDs [msg-001, msg-002] (arrived=false, recoveryRead already true).
+  // Unacknowledged visible rows MUST still be acknowledged, and later readVisible() must acknowledge newly visible rows.
+  pageStatus = 200;
+  c.foregroundChanged();
+  for (let i = 0; i < 60 && (ackBatches.length < 2 || c.state().refreshing); i += 1) {
+    await Promise.resolve();
+  }
+  expect(ackBatches).toEqual([["msg-001"], ["msg-001"]]);
+
+  visible = ["msg-001", "msg-002"];
+  c.readVisible();
+  for (let i = 0; i < 60 && ackBatches.length < 3; i += 1) {
+    await Promise.resolve();
+  }
+  expect(ackBatches).toEqual([["msg-001"], ["msg-001"], ["msg-002"]]);
+});
+
+// --- Round 4 P2(a): Authoritative latest-page GET sets recoveryRead even when init already succeeded ---
+test("R4-P2: foreground retry after open() init succeeded and GET /messages failed 503 unlocks canConfirmReview", async () => {
+  const values = new Map<string, string>();
+  const store: MobileSecureStore = {
+    kind: "secure",
+    async get(key) { return values.get(key); },
+    async set(key, value) { values.set(key, value); },
+    async delete(key) { values.delete(key); },
+  };
+  const recovery = createTalkRecoveryStore({
+    store,
+    scope: { product: "yurume", hostUrl: session.hostUrl, actorApId: me },
+  });
+  await recovery.save([
+    {
+      contact: { type: "user", apId: alice.ap_id },
+      content: "restored after crash",
+      attachments: [],
+      sendState: "uncertain",
+      intent: { attemptId: "attempt-r4-p2", content: "restored after crash", attachments: [] },
+    },
+  ]);
+
+  let initCalls = 0;
+  let pageStatus = 503;
+  let homeRefreshes = 0;
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const path = new URL(String(input)).pathname;
+    if (path.endsWith("/read-observed/init")) {
+      initCalls += 1;
+      return observedInitAck();
+    }
+    if (path.endsWith("/read-observed")) return observedMessageAck(init);
+    if (pageStatus !== 200) {
+      return Response.json({ error: "messages unavailable" }, { status: pageStatus });
+    }
+    return Response.json({ messages: [makeMessage(1)], has_more: false });
+  }) as typeof fetch;
+
+  const c = createTalkController({
+    session,
+    actorApId: me,
+    recovery,
+    refreshHome: async () => { homeRefreshes += 1; },
+    observedMessageIds: () => c.state().messages.map((m) => m.id),
+    receive: { isForeground: () => true, schedule: () => () => {} },
+  });
+  controllers.push(c);
+
+  // open() succeeds at read-observed/init (setting readObservedInitialized=true) but fails GET /messages (503).
+  await c.open(alice);
+  expect(initCalls).toBe(1);
+  expect(c.state().uncertain).toBe(true);
+  expect(c.state().recovery?.canConfirmReview).toBe(false);
+  expect(c.state().error).not.toBe("");
+
+  // Foreground retry skips init (already initialized) and succeeds at GET /messages -> MUST unlock canConfirmReview!
+  pageStatus = 200;
+  c.foregroundChanged();
+  for (let i = 0; i < 60 && homeRefreshes < 1; i += 1) {
+    await Promise.resolve();
+  }
+  expect(initCalls).toBe(1);
+  expect(c.state().error).toBe("");
+  expect(c.state().messages).toHaveLength(1);
+  expect(c.state().recovery?.canConfirmReview).toBe(true);
+
+  await c.confirmRecoveryReview();
+  expect(c.state().uncertain).toBe(false);
+});

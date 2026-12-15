@@ -93,13 +93,15 @@ interface Conversation {
   readError: string;
   sendError: string;
   sendOutcome: number;
-  confirmed: Map<string, TalkMessage>;
+  confirmedSeq: number;
+  confirmed: Map<string, { message: TalkMessage; seq: number }>;
   hasMore: boolean | undefined;
   nextCursor: string | null;
   cursors: Set<string>;
   historyError: string;
   gaps: Map<string, { cursor: string | null; seen: Set<string> }>;
   pendingRead: boolean;
+  needsOpenRead: boolean;
   readObservedInitialized: boolean;
   acknowledged: Set<string>;
   acknowledging: Set<string>;
@@ -715,12 +717,15 @@ export function createTalkController(options: {
         if (!owns()) return;
         const shown = new Set(entry.messages.map(message => message.id));
         const arrived = page.messages.some(message => !shown.has(message.id));
+        const needsPendingReadRecompute =
+          needsInitialRead || entry.needsOpenRead || entry.recoveryRead !== true;
         mergeLatest(entry, page);
-        if (needsInitialRead) {
-          // Record authoritative initial history read so restored uncertain sends
-          // can be explicitly confirmed after foreground/manual recovery, and
-          // recompute pendingRead for previously loaded rows too.
-          entry.recoveryRead = true;
+        // Every successful authoritative latest-page GET satisfies recoveryRead
+        // so restored uncertain sends can be explicitly confirmed even if open()
+        // succeeded at read-observed/init and then failed the initial page GET.
+        entry.recoveryRead = true;
+        entry.needsOpenRead = false;
+        if (needsPendingReadRecompute) {
           entry.pendingRead ||= entry.messages.some(message => !entry.acknowledged.has(message.id));
         }
         entry.pendingRead ||= arrived;
@@ -807,7 +812,8 @@ export function createTalkController(options: {
     // page has observed it, and never unlocks an uncertain send.
     for (const message of page.messages) entry.confirmed.delete(message.id);
     entry.messages = appendUniqueMobileItemsById(
-      appendUniqueMobileItemsById(prefix, page.messages), [...entry.confirmed.values()],
+      appendUniqueMobileItemsById(prefix, page.messages),
+      [...entry.confirmed.values()].map(item => item.message),
     );
     for (const id of entry.gaps.keys()) {
       if (!entry.messages.some(message => message.id === id)) entry.gaps.delete(id);
@@ -820,10 +826,10 @@ export function createTalkController(options: {
     if (!entry) {
       entry = {
         contact, localSend: false, messages: [], content: "", draftRevision: 0, sending: false, uncertain: false,
-        readError: "", sendError: "", sendOutcome: 0, confirmed: new Map(),
+        readError: "", sendError: "", sendOutcome: 0, confirmedSeq: 0, confirmed: new Map(),
         hasMore: undefined, nextCursor: null, cursors: new Set(), historyError: "",
         gaps: new Map(),
-        pendingRead: false, readObservedInitialized: false, homePending: false, acknowledged: new Set(), acknowledging: new Set(),
+        pendingRead: false, needsOpenRead: false, readObservedInitialized: false, homePending: false, acknowledged: new Set(), acknowledging: new Set(),
       };
       conversations.set(key, entry);
       const owned = entry, expected = authority;
@@ -845,7 +851,8 @@ export function createTalkController(options: {
         },
         adopt(message) {
           owned.messages = owned.messages.map(previous => previous.id === message.id ? message : previous);
-          if (owned.confirmed.has(message.id)) owned.confirmed.set(message.id, message);
+          const confirmed = owned.confirmed.get(message.id);
+          if (confirmed) owned.confirmed.set(message.id, { ...confirmed, message });
         },
         remove(id) {
           const index = owned.messages.findIndex(message => message.id === id), next = index >= 0 ? owned.messages[index + 1] : undefined;
@@ -901,9 +908,9 @@ export function createTalkController(options: {
     if (entry.messageActions?.state()?.pending) {
       readAbort = undefined; loading = false; loadingOlder = false; publish(); return;
     }
-    entry.confirmed.clear();
-    entry.gaps.clear();
+    const confirmedBeforeOpen = entry.confirmedSeq;
     entry.pendingRead = false;
+    entry.needsOpenRead = true;
     entry.readObservedInitialized = false;
     entry.acknowledged.clear();
     entry.acknowledging.clear();
@@ -920,18 +927,26 @@ export function createTalkController(options: {
       const page = await loadTalkMessagePage(requestSession, contact, read.signal);
       if (!current(expected, incarnation, entry)) return;
       const { messages } = page;
+      entry.gaps.clear();
       entry.hasMore = page.hasMore;
       entry.nextCursor = page.nextCursor;
       entry.cursors = new Set(page.nextCursor ? [page.nextCursor] : []);
+      for (const [id, item] of entry.confirmed) {
+        if (item.seq <= confirmedBeforeOpen) entry.confirmed.delete(id);
+      }
       for (const message of messages) entry.confirmed.delete(message.id);
       // A read started before a send ACK may omit that message. Merge only
       // ACKs received since this read began, preserving the producer page limit.
-      entry.messages = appendUniqueMobileItemsById(messages, [...entry.confirmed.values()]);
+      entry.messages = appendUniqueMobileItemsById(
+        messages,
+        [...entry.confirmed.values()].map(item => item.message),
+      );
       if (entry.sendOutcome === sendOutcome && !entry.sending) {
         entry.sendError = "";
         if (!entry.restoredIntent && (entry.uncertain || entry.sendIntent)) { entry.uncertain = false; entry.sendIntent = undefined; changedRecovery(); }
       }
       entry.recoveryRead = true;
+      entry.needsOpenRead = false;
       entry.pendingRead = entry.messages.length > 0;
       loading = false;
       publish();
@@ -1160,7 +1175,8 @@ export function createTalkController(options: {
       accepted = true;
       entry.sendIntent = undefined;
       recoveryRevision++;
-      entry.confirmed.set(message.id, message);
+      entry.confirmedSeq += 1;
+      entry.confirmed.set(message.id, { message, seq: entry.confirmedSeq });
       entry.messages = appendUniqueMobileItemsById(entry.messages, [message]);
       entry.sendOutcome += 1;
       entry.attachments?.commit(draft.ids);

@@ -34,7 +34,7 @@ env:
   BUN_INSTALL_CACHE_DIR: ${{ github.workspace }}/.bun-cache/yurumeet-mobile
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
   RUST_TOOLCHAIN: 1.97.1
-  MOBILE_KIT_SOURCE_REF: ${{ inputs.mobile_kit_source_ref || '310285d47cb1fe8cacb4e4be49e26281250fb9e8' }}
+  MOBILE_KIT_SOURCE_REF: ${{ inputs.mobile_kit_source_ref || 'b9d82f8e91c27175f4bbd8d7bc7ca6d2b3625a61' }}
   TAKOSUMI_SOURCE_REF: f169630707b85e21a1b543ce2403adb8ee4b7115
   YURUCOMMU_CORE_SOURCE_REF: 6e496f525e382fbfdb6e0752295caf2aca9d6f77
 

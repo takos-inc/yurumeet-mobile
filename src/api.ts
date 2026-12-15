@@ -5,6 +5,7 @@ import {
   normalizeNotificationPusherGatewayUrl,
   registerNotificationPusherWithHost,
   unregisterNotificationPusherWithHost,
+  type FetchLike,
   type MobilePushRegistrationCallbackInput,
   type MobileSession,
   type WireDecoder,
@@ -168,6 +169,211 @@ export function isUncertainMessageSend(cause: unknown): boolean {
     (cause instanceof MobileApiError && !(cause.status >= 400 && cause.status < 500 && cause.status !== 408));
 }
 
+function untilAbort<T>(
+  promise: Promise<T>,
+  signal: AbortSignal,
+  preferSettled = false,
+): Promise<T> {
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    let abortQueued = false;
+    const abortReason = () =>
+      signal.reason ??
+      new Error(
+        "サーバーの応答を時間内に確認できませんでした。状態を確認してから操作してください。",
+      );
+    const finishAbort = () => {
+      if (settled) return;
+      settled = true;
+      signal.removeEventListener("abort", onAbort);
+      reject(abortReason());
+    };
+    const onAbort = () => {
+      if (settled || abortQueued) return;
+      abortQueued = true;
+      signal.removeEventListener("abort", onAbort);
+      if (preferSettled) {
+        // Yield one microtask so an already-fulfilled HTTP error Response
+        // (settled immediately before synchronous abort) wins over abort.
+        queueMicrotask(finishAbort);
+      } else {
+        finishAbort();
+      }
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      (value) => {
+        if (settled) return;
+        settled = true;
+        signal.removeEventListener("abort", onAbort);
+        resolve(value);
+      },
+      (cause) => {
+        if (settled) return;
+        settled = true;
+        signal.removeEventListener("abort", onAbort);
+        reject(cause);
+      },
+    );
+    if (signal.aborted) onAbort();
+  });
+}
+
+async function readBodyText(
+  response: Response,
+  signal: AbortSignal,
+): Promise<string> {
+  if (signal.aborted) {
+    void response.body?.cancel().catch(() => {});
+    throw (
+      signal.reason ??
+      new Error(
+        "サーバーの応答を時間内に確認できませんでした。状態を確認してから操作してください。",
+      )
+    );
+  }
+  const reader = response.body!.getReader();
+  const decoder = new TextDecoder();
+  let text = "";
+  try {
+    for (;;) {
+      const { done, value } = await untilAbort(reader.read(), signal);
+      if (done) break;
+      if (value) text += decoder.decode(value, { stream: true });
+    }
+    text += decoder.decode();
+    return text;
+  } catch (cause) {
+    void reader.cancel().catch(() => {});
+    throw cause;
+  } finally {
+    reader.releaseLock();
+  }
+}
+
+async function invokeFallbackBodyReader<T>(
+  response: Response,
+  read: () => Promise<T>,
+  signal: AbortSignal,
+): Promise<T> {
+  if (signal.aborted) {
+    void response.body?.cancel().catch(() => {});
+    throw (
+      signal.reason ??
+      new Error(
+        "サーバーの応答を時間内に確認できませんでした。状態を確認してから操作してください。",
+      )
+    );
+  }
+  const trackedReaders = new Set<ReadableStreamDefaultReader<Uint8Array>>();
+  const body = response.body;
+  let restoreGetReader: (() => void) | undefined;
+  if (body && !body.locked && typeof body.getReader === "function") {
+    const originalGetReader = body.getReader;
+    const ownDescriptor = Object.getOwnPropertyDescriptor(body, "getReader");
+    try {
+      Object.defineProperty(body, "getReader", {
+        configurable: true,
+        writable: true,
+        value: function (
+          this: ReadableStream<Uint8Array>,
+          ...args: Parameters<ReadableStream<Uint8Array>["getReader"]>
+        ) {
+          const reader = originalGetReader.apply(this, args);
+          if (reader && typeof (reader as ReadableStreamDefaultReader<Uint8Array>).cancel === "function") {
+            trackedReaders.add(reader as ReadableStreamDefaultReader<Uint8Array>);
+          }
+          return reader;
+        },
+      });
+      restoreGetReader = () => {
+        if (ownDescriptor) {
+          Object.defineProperty(body, "getReader", ownDescriptor);
+        } else {
+          Reflect.deleteProperty(body, "getReader");
+        }
+      };
+    } catch {
+      // Non-configurable body stream; best-effort body.cancel() still runs on abort.
+    }
+  }
+  let pending: Promise<T> | undefined;
+  try {
+    pending = read();
+    return await untilAbort(pending, signal);
+  } catch (cause) {
+    for (const reader of trackedReaders) {
+      void reader.cancel().catch(() => {});
+    }
+    void response.body?.cancel().catch(() => {});
+    if (pending) {
+      void pending.then(
+        () => {
+          if (signal.aborted) void response.body?.cancel().catch(() => {});
+        },
+        () => {},
+      );
+    }
+    throw cause;
+  } finally {
+    restoreGetReader?.();
+  }
+}
+
+function boundResponse(response: Response, signal: AbortSignal): Response {
+  const originalText = response.text;
+  const originalJson = response.json;
+  const hasUnlockedReadableBody = () =>
+    response instanceof Response &&
+    !response.bodyUsed &&
+    response.body !== null &&
+    !response.body.locked;
+  // Use strict prototype identity so a bound custom method named "json"/"text"
+  // is never bypassed.
+  const canReadTextStream = () =>
+    hasUnlockedReadableBody() && originalText === Response.prototype.text;
+  const canReadJsonStream = () =>
+    hasUnlockedReadableBody() && originalJson === Response.prototype.json;
+  const readText = () =>
+    canReadTextStream()
+      ? readBodyText(response, signal)
+      : invokeFallbackBodyReader(response, () => originalText.call(response), signal);
+  const readJson = async () =>
+    canReadJsonStream()
+      ? JSON.parse(await readBodyText(response, signal))
+      : await invokeFallbackBodyReader(response, () => originalJson.call(response), signal);
+  try {
+    Object.defineProperties(response, {
+      text: { configurable: true, writable: true, value: readText },
+      json: { configurable: true, writable: true, value: readJson },
+    });
+    return response;
+  } catch {
+    // Frozen or non-extensible Responses cannot redefine own properties and
+    // would trigger Proxy get-trap invariant TypeErrors on non-writable own
+    // json/text properties. Delegate via a plain wrapper forwarding native
+    // getters directly to the underlying Response instance.
+    return {
+      get ok() { return response.ok; },
+      get status() { return response.status; },
+      get statusText() { return response.statusText; },
+      get headers() { return response.headers; },
+      get body() { return response.body; },
+      get bodyUsed() { return response.bodyUsed; },
+      get url() { return response.url; },
+      get redirected() { return response.redirected; },
+      get type() { return response.type; },
+      text: readText,
+      json: readJson,
+      arrayBuffer: () => response.arrayBuffer(),
+      blob: () => response.blob(),
+      bytes: () => response.bytes(),
+      formData: () => response.formData(),
+      clone: () => response.clone(),
+    } as Response;
+  }
+}
+
 async function response<T>(
   session: MobileSession,
   path: string,
@@ -192,7 +398,33 @@ async function response<T>(
     const request: RequestInit & Pick<ClientOptions, "maxRedirections"> = {
       ...init, signal: owned.signal, credentials: "omit", redirect: "error", maxRedirections: 0, cache: "no-store", referrerPolicy: "no-referrer",
     };
-    const value = await createMobileApiClient({ session: selected }).wire(path, decoder, request);
+    const boundedFetch: FetchLike = async (input, requestInit) => {
+      if (owned.signal.aborted) throw owned.signal.reason;
+      const pending = globalThis.fetch(input, requestInit);
+      let res: Response;
+      try {
+        res = await untilAbort(pending, owned.signal, true);
+      } catch (cause) {
+        // Some native fetch implementations settle after abort; cancel unread
+        // late response bodies so native HTTP resources do not leak.
+        void pending.then(
+          (late) => {
+            void late.body?.cancel().catch(() => {});
+          },
+          () => {},
+        );
+        throw cause;
+      }
+      if (owned.signal.aborted && res.ok) {
+        void res.body?.cancel().catch(() => {});
+        throw owned.signal.reason;
+      }
+      return boundResponse(res, owned.signal);
+    };
+    const value = await createMobileApiClient({
+      session: selected,
+      fetch: boundedFetch,
+    }).wire(path, decoder, request);
     if (owned.signal.aborted) throw owned.signal.reason;
     return value;
   } catch (cause) {
